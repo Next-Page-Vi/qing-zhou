@@ -327,6 +327,7 @@ systemctl daemon-reload && systemctl enable --now qingzhou
 | `QZ_THEME` | 空 | `builtin`、`vue` 或 `builtin-vue`（忽略大小写）时强制使用内嵌 React，忽略已安装主题、浏览器试用和 `QZ_WEB_DIR`。主题白屏且管理员没有本地密码时用它恢复 |
 | `QZ_ADMIN_USER` | `mllt992` | 初始管理员用户名（仅首次 seed 生效）。**一键脚本安装时会问，默认写入 `admin`** |
 | `QZ_ADMIN_PASS` | 随机生成 | 初始管理员密码；留空则随机生成并打印到日志 |
+| `QZ_OIDC_SIGNUP_ISSUER` | 未设置，额外开户关闭 | 填写单个完整 HTTPS Issuer，含路径、端口及原有尾斜杠。与面板 Issuer 精确匹配且启用 OIDC 和自动注册时，允许在关闭注册或邀请码模式下首次登录开户。保留邮箱验证要求，改动后须重启。详见 [OIDC 接入与回滚](docs/oauth2.md) |
 | `QZ_SECRET_KEY` | 数据目录 `secret.key`（没有则自动生成） | **加密库内敏感配置的主密钥**。留空时读数据库同目录的 `secret.key`，没有就生成 32 字节并写入（0600）。显式设置的环境变量优先于该文件。**一旦使用勿再更换**，否则已加密内容无法解密；启动时会对照库内密钥指纹，不匹配则拒绝启动 |
 | `QZ_UPDATE_REPO` | `mllt992/qing-zhou` | 「在线更新」检查的 GitHub 仓库；fork 后想发自己的版本就改成你的仓库 |
 | `QZ_UPDATE_GITHUB_TOKEN` | 空 | 仅用于提升 GitHub API 匿名速率上限（60/时），公开仓库无需任何权限。主题目录请求也只用它访问 `github.com` / `api.github.com`，不会发给 `raw.githubusercontent.com` 或主题包下载地址 |
