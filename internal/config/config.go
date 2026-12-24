@@ -1,9 +1,13 @@
 package config
 
 import (
+	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Config holds runtime configuration. Everything has a sensible default so the
@@ -25,6 +29,39 @@ type Config struct {
 	// ThemeCatalogURL optionally overrides the official theme catalog JSON URL
 	// (host-controlled only via QZ_THEME_CATALOG_URL).
 	ThemeCatalogURL string
+	// OIDCSignupIssuer is controlled by the host, never by panel settings.
+	OIDCSignupIssuer *OIDCSignupIssuer
+}
+
+// OIDCSignupIssuer keeps the original issuer spelling, including a trailing slash.
+type OIDCSignupIssuer struct{ raw string }
+
+func (i *OIDCSignupIssuer) Matches(issuer string) bool {
+	return i != nil && i.raw == issuer
+}
+
+// ParseOAuthURL checks the common URL requirements for issuers, endpoints and callbacks.
+func ParseOAuthURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || len(raw) > 2048 {
+		return nil, errors.New("请填写完整的 HTTPS 地址，不含查询参数或片段")
+	}
+	return u, nil
+}
+
+func parseOIDCSignupIssuer(raw string) *OIDCSignupIssuer {
+	raw = strings.TrimSpace(raw)
+	u, err := ParseOAuthURL(raw)
+	// url.Parse also accepts wildcards, list separators and whitespace in paths.
+	if err != nil || strings.ContainsAny(raw, "*;,|?#\\") || strings.IndexFunc(raw, unicode.IsSpace) >= 0 || strings.HasSuffix(u.Host, ":") {
+		return nil
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil
+		}
+	}
+	return &OIDCSignupIssuer{raw: raw}
 }
 
 // LegacyComposeKey is the public example that older Compose files shipped.
@@ -48,10 +85,11 @@ func Load() *Config {
 		DBPath:        dbPath,
 		AdminUsername: env("QZ_ADMIN_USER", "mllt992"),
 		// Empty means: generate a random password on first-run seed and log it.
-		AdminPassword:   os.Getenv("QZ_ADMIN_PASS"),
-		SSHKeyDir:       env("QZ_SSH_KEY_DIR", defaultSiblingDir(dbPath, "ssh-keys")),
-		ThemesDir:       env("QZ_THEMES_DIR", defaultSiblingDir(dbPath, "themes")),
-		ThemeCatalogURL: os.Getenv("QZ_THEME_CATALOG_URL"),
+		AdminPassword:    os.Getenv("QZ_ADMIN_PASS"),
+		SSHKeyDir:        env("QZ_SSH_KEY_DIR", defaultSiblingDir(dbPath, "ssh-keys")),
+		ThemesDir:        env("QZ_THEMES_DIR", defaultSiblingDir(dbPath, "themes")),
+		ThemeCatalogURL:  os.Getenv("QZ_THEME_CATALOG_URL"),
+		OIDCSignupIssuer: parseOIDCSignupIssuer(os.Getenv("QZ_OIDC_SIGNUP_ISSUER")),
 	}
 }
 

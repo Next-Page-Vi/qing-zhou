@@ -81,6 +81,7 @@ func main() {
 	defer app.Close()
 	app.SetSSHKeyDir(cfg.SSHKeyDir)
 	app.SetThemesDir(cfg.ThemesDir, cfg.ThemeCatalogURL)
+	app.SetOIDCSignupIssuer(cfg.OIDCSignupIssuer)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

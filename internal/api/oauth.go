@@ -11,13 +11,17 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/net/idna"
 	"golang.org/x/oauth2"
 	"qingzhou/internal/auth"
+	"qingzhou/internal/config"
 	"qingzhou/internal/idgen"
 	"qingzhou/internal/store"
 )
@@ -62,13 +66,6 @@ func (a *API) oauthConfig() (oauthConfig, error) {
 	return c, err
 }
 
-func oauthURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || len(raw) > 2048 {
-		return nil, fmt.Errorf("请填写完整的 HTTPS 地址，不含查询参数或片段")
-	}
-	return u, nil
-}
 func (c *oauthConfig) validate() error {
 	c.Name = strings.TrimSpace(c.Name)
 	c.Issuer = strings.TrimSpace(c.Issuer)
@@ -83,10 +80,10 @@ func (c *oauthConfig) validate() error {
 	if !c.Enabled && c.Issuer == "" && c.RedirectURL == "" {
 		return nil
 	}
-	if _, err := oauthURL(c.Issuer); err != nil {
+	if _, err := config.ParseOAuthURL(c.Issuer); err != nil {
 		return err
 	}
-	u, err := oauthURL(c.RedirectURL)
+	u, err := config.ParseOAuthURL(c.RedirectURL)
 	if err != nil {
 		return err
 	}
@@ -190,7 +187,7 @@ func (t oauthTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, nil
 }
 func (a *API) discoverOAuth(ctx context.Context, c oauthConfig) (context.Context, *oidc.Provider, *oauth2.Config, error) {
-	u, err := oauthURL(c.Issuer)
+	u, err := config.ParseOAuthURL(c.Issuer)
 	if err != nil {
 		return ctx, nil, nil, err
 	}
@@ -211,7 +208,7 @@ func (a *API) discoverOAuth(ctx context.Context, c oauthConfig) (context.Context
 		return ctx, nil, nil, err
 	}
 	for _, raw := range []string{meta.Authorization, meta.Token, meta.JWKS, meta.UserInfo} {
-		v, e := oauthURL(raw)
+		v, e := config.ParseOAuthURL(raw)
 		if e != nil || v.Scheme != u.Scheme || v.Host != u.Host {
 			return ctx, nil, nil, fmt.Errorf("认证端点必须是与 Issuer 同源的 HTTPS 地址")
 		}
@@ -368,6 +365,32 @@ func (a *API) handleUserOAuth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// oauthSignupEmail returns the verified recovery address eligible for a new account.
+func oauthSignupEmail(info *oidc.UserInfo, open bool) *string {
+	raw := info.Email
+	if !info.EmailVerified || raw == "" || len(raw) > 254 {
+		return nil
+	}
+	if open {
+		return &info.Email // Preserve the existing open-registration policy.
+	}
+	if !validEmail(raw) || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+		return nil
+	}
+	address, err := mail.ParseAddress(raw)
+	if err != nil || address.Address != raw {
+		return nil
+	}
+	_, domain, _ := strings.Cut(raw, "@")
+	ascii, err := idna.Lookup.ToASCII(domain)
+	if err != nil || !isValidDNSName(ascii) {
+		return nil
+	}
+	// Match local registration and password recovery, including for IDNs.
+	email := strings.ToLower(raw)
+	return &email
+}
+
 func (a *API) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -496,10 +519,13 @@ func (a *API) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { <-a.oauthFinalize }()
 	var nu *store.NewUser
-	verified := info.EmailVerified && info.Email != "" && len(info.Email) <= 254
-	if c.AutoRegister && a.registerMode() == "open" {
+	var email *string
+	trustedIssuerMatches := a.oidcSignupIssuer.Matches(c.Issuer)
+	open := a.registerMode() == "open"
+	if c.AutoRegister && (open || trustedIssuerMatches) {
 		require, _ := a.st.GetSettingBool("email_verify_required")
-		if !require || verified {
+		email = oauthSignupEmail(info, open)
+		if !require || email != nil {
 			suffix, e := idgen.RandHex(12)
 			if e != nil {
 				finish("server")
@@ -514,8 +540,8 @@ func (a *API) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 			// No usable local password is assigned. Verified email password recovery
 			// can establish one later; bcrypt rejects this explicit unset marker.
 			nu = &store.NewUser{Username: "oauth_" + suffix, PasswordHash: "!oauth2", Points: bonus, SubToken: sub}
-			if verified {
-				nu.Email = info.Email
+			if email != nil {
+				nu.Email = *email
 			}
 		}
 	}
@@ -524,7 +550,7 @@ func (a *API) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		finish("server")
 		return
 	}
-	uid, provision, err := a.st.OAuthLoginUser(ctx, c.Issuer, id.Subject, nu, verified, cr.UUID, cr.Password)
+	uid, provision, err := a.st.OAuthLoginUser(ctx, c.Issuer, id.Subject, nu, email != nil, cr.UUID, cr.Password)
 	if errors.Is(err, store.ErrOAuthEmailExists) {
 		finish("email_exists")
 		return

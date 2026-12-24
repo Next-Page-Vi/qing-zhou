@@ -19,6 +19,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"qingzhou/internal/auth"
+	"qingzhou/internal/config"
+	"qingzhou/internal/sbctl"
 	"qingzhou/internal/store"
 )
 
@@ -45,7 +47,10 @@ type oauthRoundTripFunc func(*http.Request) (*http.Response, error)
 func (f oauthRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func newOAuthFixture(t *testing.T) *oauthFixture {
 	t.Helper()
+	t.Setenv("QZ_OIDC_SIGNUP_ISSUER", "")
+	t.Setenv("QZ_PUBLIC_BASE", "")
 	a, st := newResetSubAPI(t)
+	a.SetOIDCSignupIssuer(config.Load().OIDCSignupIssuer)
 	st.SetSecretKey([]byte("test-at-rest-key"))
 	t.Cleanup(a.Close)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -107,7 +112,14 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 			if f.fault == "subject" {
 				subject = "different-user"
 			}
-			json.NewEncoder(w).Encode(J{"sub": subject, "name": "Admin From Center", "role": "admin", "email": f.email, "email_verified": f.verified})
+			info := J{"sub": subject, "name": "Admin From Center", "role": "admin", "email": f.email, "email_verified": f.verified}
+			switch f.fault {
+			case "missing_email":
+				delete(info, "email")
+			case "missing_verified":
+				delete(info, "email_verified")
+			}
+			json.NewEncoder(w).Encode(info)
 		default:
 			http.NotFound(w, r)
 		}
@@ -428,11 +440,13 @@ func TestOAuthRejectsUntrustedClaims(t *testing.T) {
 	}
 }
 func TestOAuthStateAndPolicy(t *testing.T) {
-	for _, mode := range []string{"missing_cookie", "wrong_cookie", "other_flow_cookie", "changed_config", "closed", "unverified", "email_collision", "banned"} {
+	for _, mode := range []string{"missing_cookie", "wrong_cookie", "other_flow_cookie", "changed_config", "closed", "code", "unverified", "email_collision", "banned"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newOAuthFixture(t)
-			if mode == "closed" {
-				f.st.SetSetting("register_mode", "code")
+			if mode == "closed" || mode == "code" {
+				if err := f.st.SetSetting("register_mode", mode); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if mode == "unverified" {
 				f.verified = false
@@ -460,7 +474,7 @@ func TestOAuthStateAndPolicy(t *testing.T) {
 			case "changed_config":
 				f.c.Name = "changed"
 				f.save(t)
-			case "closed", "unverified":
+			case "closed", "code", "unverified":
 				expected = "registration"
 			case "email_collision":
 				expected = "email_exists"
@@ -699,4 +713,302 @@ func TestEmailChangeViaOAuth(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (f *oauthFixture) signupPolicy(t *testing.T, mode, issuer string) {
+	t.Helper()
+	if err := f.st.SetSetting("register_mode", mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QZ_OIDC_SIGNUP_ISSUER", issuer)
+	f.a.SetOIDCSignupIssuer(config.Load().OIDCSignupIssuer)
+}
+
+func (f *oauthFixture) login(t *testing.T) (*store.User, *http.Cookie) {
+	t.Helper()
+	state, cookie := f.start(t)
+	w := f.callback(state, cookie)
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || loc != "https://panel.example/#/oauth2/callback" {
+		t.Fatalf("callback: %d %s", w.Code, loc)
+	}
+	session := oauthSessionCookie(t, w)
+	claims, err := auth.Parse(f.a.secret, session.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.st.UserByID(claims.UserID)
+	if err != nil || u == nil {
+		t.Fatalf("missing logged-in user: %v", err)
+	}
+	return u, session
+}
+
+func (f *oauthFixture) checkCounts(t *testing.T, users, bindings int) {
+	t.Helper()
+	var gotUsers, gotBindings int
+	if err := f.st.DB().QueryRow("SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM oauth_identities)").Scan(&gotUsers, &gotBindings); err != nil {
+		t.Fatal(err)
+	}
+	if gotUsers != users || gotBindings != bindings {
+		t.Fatalf("users/bindings = %d/%d, want %d/%d", gotUsers, gotBindings, users, bindings)
+	}
+}
+
+func (f *oauthFixture) rejectLogin(t *testing.T, code string) {
+	t.Helper()
+	state, cookie := f.start(t)
+	w := f.callback(state, cookie)
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || loc != "https://panel.example/#/oauth2/callback?error="+code {
+		t.Fatalf("want %s, got %d %s", code, w.Code, loc)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == cookieName {
+			t.Fatal("issued a session on rejected login")
+		}
+	}
+}
+
+func TestOAuthTrustedSignupPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		mode, trust string
+		auto, allow bool
+	}{
+		{"closed", "exact", true, true}, {"code", "exact", true, true},
+		{"closed", "unset", true, false}, {"code", "unset", true, false},
+		{"closed", "path", true, false}, {"code", "port", true, false},
+		{"closed", "slash", true, false}, {"code", "prefix", true, false},
+		{"open", "unset", true, true}, {"open", "path", true, true}, {"open", "exact", true, true},
+		{"open", "exact", false, false}, {"closed", "exact", false, false}, {"code", "exact", false, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/auto=%t", tc.mode, tc.trust, tc.auto), func(t *testing.T) {
+			f := newOAuthFixture(t)
+			const path = "/application/o/qingzhou/"
+			f.c.Issuer = f.server.URL + path
+			f.discoveryIssuer, f.tokenIssuer = f.c.Issuer, f.c.Issuer
+			f.c.AutoRegister = tc.auto
+			f.save(t)
+			trust := "  " + f.c.Issuer + "  "
+			switch tc.trust {
+			case "unset":
+				trust = ""
+			case "path":
+				trust = f.server.URL + "/application/o/another/"
+			case "port":
+				trust = "https://127.0.0.1:10443" + path
+			case "slash":
+				trust = strings.TrimSuffix(f.c.Issuer, "/")
+			case "prefix":
+				trust = f.server.URL
+			}
+			f.signupPolicy(t, tc.mode, trust)
+			if !tc.allow {
+				f.rejectLogin(t, "registration")
+				f.checkCounts(t, 0, 0)
+				return
+			}
+			u, _ := f.login(t)
+			f.checkCounts(t, 1, 1)
+			if u.Role != "user" || u.Status != "active" || u.EmailGateExempt || !u.EmailVerified || u.Email.String != f.email {
+				t.Fatal("unexpected role, status or email policy")
+			}
+			identity, err := f.st.OAuthIdentityForUser(u.ID, f.c.Issuer)
+			if err != nil || identity == nil || !identity.Provisioned || identity.Subject != f.subject {
+				t.Fatalf("missing exact binding: %v", err)
+			}
+		})
+	}
+}
+
+func TestOAuthTrustedSignupEmail(t *testing.T) {
+	for _, tc := range []struct {
+		mode, input    string
+		require, allow bool
+	}{
+		{"closed", "missing_email", true, false}, {"code", "missing_verified", true, false},
+		{"closed", "unverified", true, false}, {"code", "unverified", true, false},
+		{"closed", "whitespace", true, false}, {"code", "malformed", true, false},
+		{"closed", "too_long", true, false}, {"open", "malformed", true, true},
+		{"closed", "missing_email", false, true}, {"code", "unverified", false, true},
+		{"open", "missing_verified", false, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/require=%t", tc.mode, tc.input, tc.require), func(t *testing.T) {
+			f := newOAuthFixture(t)
+			f.signupPolicy(t, tc.mode, f.c.Issuer)
+			if err := f.st.SetSettingBool("email_verify_required", tc.require); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.input {
+			case "missing_email", "missing_verified":
+				f.fault = tc.input
+			case "unverified":
+				f.verified = false
+			case "whitespace":
+				f.email = "  "
+			case "malformed":
+				f.email = "invalid"
+			case "too_long":
+				f.email = strings.Repeat("a", 255) + "@example.com"
+			}
+			if !tc.allow {
+				f.rejectLogin(t, "registration")
+				f.checkCounts(t, 0, 0)
+				return
+			}
+			u, _ := f.login(t)
+			if u.EmailGateExempt || (!tc.require && (u.EmailVerified || u.Email.Valid)) {
+				t.Fatal("unexpected email exemption or unverified email stored")
+			}
+		})
+	}
+}
+
+// Exercise the real local provisioning path without applying a config to a node.
+type oauthTestApplier struct{}
+
+func (oauthTestApplier) Apply([]byte) error { return nil }
+
+func TestOAuthTrustedSignupLocalRegistration(t *testing.T) {
+	for _, mode := range []string{"closed", "code", "open"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newOAuthFixture(t)
+			f.signupPolicy(t, mode, f.c.Issuer)
+			codes, err := f.st.GenerateRegCodes(1, 1, "test", nil)
+			if err != nil || len(codes) != 1 {
+				t.Fatalf("invitation: %v", err)
+			}
+			f.login(t)
+			if _, ok := f.st.RegCodeRedeemable(codes[0]); !ok {
+				t.Fatal("OIDC signup consumed the invitation")
+			}
+			w := f.request("GET", "/api/config", "")
+			var cfg struct {
+				Data struct {
+					Mode   string `json:"register_mode"`
+					Open   *bool  `json:"registration_open"`
+					OAuth  bool   `json:"oauth2_enabled"`
+					Verify bool   `json:"email_verify_required"`
+				}
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &cfg) != nil || cfg.Data.Mode != mode ||
+				cfg.Data.Open == nil || *cfg.Data.Open != (mode != "closed") || !cfg.Data.OAuth || !cfg.Data.Verify ||
+				strings.Contains(w.Body.String(), f.c.Issuer) {
+				t.Fatalf("unexpected public config: %d %s", w.Code, w.Body)
+			}
+			f.a.outboundMail = func(string, string, string) {}
+			f.a.SetSbController(sbctl.New(f.st, oauthTestApplier{}, nil, "{}", ""))
+			const path = "/api/auth/register"
+			w = f.request("POST", path, `{"username":"local","password":"local-pass","email":"local@example.com"}`)
+			switch mode {
+			case "closed":
+				if w.Code != 403 {
+					t.Fatalf("closed register: %d %s", w.Code, w.Body)
+				}
+				f.checkCounts(t, 1, 1)
+			case "code":
+				if w.Code != 400 || !strings.Contains(w.Body.String(), "注册码") {
+					t.Fatalf("missing code: %d %s", w.Code, w.Body)
+				}
+				w = f.request("POST", path, fmt.Sprintf(`{"username":"local","password":"local-pass","code":%q}`, codes[0]))
+				if _, ok := f.st.RegCodeRedeemable(codes[0]); w.Code != 200 || ok {
+					t.Fatalf("valid code: %d %s", w.Code, w.Body)
+				}
+				f.checkCounts(t, 2, 1)
+			case "open":
+				if w.Code != 200 || !strings.Contains(w.Body.String(), `"need_verify":true`) {
+					t.Fatalf("open register: %d %s", w.Code, w.Body)
+				}
+				f.checkCounts(t, 2, 1)
+			}
+		})
+	}
+}
+
+func TestOAuthTrustedSignupHostOnly(t *testing.T) {
+	f := newOAuthFixture(t)
+	if err := f.st.SetSetting("register_mode", "closed"); err != nil {
+		t.Fatal(err)
+	}
+	_, admin := f.admin(t)
+	for _, key := range []string{"oidc_signup_issuer", "QZ_OIDC_SIGNUP_ISSUER"} {
+		body := fmt.Sprintf(`{%q:%q}`, key, f.c.Issuer)
+		if w := f.request("PUT", "/api/admin/oauth2", body, admin); w.Code != http.StatusBadRequest {
+			t.Fatalf("accepted %s via OAuth JSON: %d", key, w.Code)
+		}
+		if w := f.request("PUT", "/api/admin/settings", body, admin); w.Code != http.StatusOK || strings.Contains(w.Body.String(), f.c.Issuer) {
+			t.Fatalf("settings: %d %s", w.Code, w.Body)
+		}
+	}
+	var n int
+	if err := f.st.DB().QueryRow("SELECT count(*) FROM settings WHERE key IN ('oidc_signup_issuer','QZ_OIDC_SIGNUP_ISSUER')").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("persisted host-only settings: %d, %v", n, err)
+	}
+	// Changing the environment after startup and adding a callback parameter cannot enable signup.
+	t.Setenv("QZ_OIDC_SIGNUP_ISSUER", f.c.Issuer)
+	state, cookie := f.start(t)
+	w := f.request("GET", oauthCallbackPath+"?code=test&state="+url.QueryEscape(state)+"&oidc_signup_issuer="+url.QueryEscape(f.c.Issuer), "", cookie)
+	if loc := w.Header().Get("Location"); !strings.Contains(loc, "error=registration") {
+		t.Fatalf("unexpected callback: %d %s", w.Code, loc)
+	}
+	f.checkCounts(t, 1, 0)
+}
+
+func TestOAuthTrustedSignupRequiresAuthorization(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.signupPolicy(t, "closed", f.c.Issuer)
+	state, cookie := f.start(t)
+	w := f.request("GET", oauthCallbackPath+"?error=access_denied&state="+url.QueryEscape(state), "", cookie)
+	if loc := w.Header().Get("Location"); !strings.Contains(loc, "error=denied") || f.exchanges != 0 {
+		t.Fatalf("provider denial: %d %s, exchanges=%d", w.Code, loc, f.exchanges)
+	}
+	state, cookie = f.start(t)
+	f.c.Enabled = false
+	f.save(t)
+	if w := f.callback(state, cookie); w.Code != http.StatusBadRequest || f.exchanges != 0 {
+		t.Fatalf("disabled callback: %d, exchanges=%d", w.Code, f.exchanges)
+	}
+	if w := f.request("POST", "/api/auth/oauth2/start", "{}"); w.Code != http.StatusBadRequest {
+		t.Fatalf("disabled start: %d", w.Code)
+	}
+	f.checkCounts(t, 0, 0)
+}
+
+func TestOAuthTrustedSignupExistingIdentity(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.signupPolicy(t, "closed", f.c.Issuer)
+	u, _ := f.login(t)
+	f.email = "alice@@example.org"
+	bound, session := f.login(t)
+	if bound.ID != u.ID || bound.Email != u.Email || !bound.EmailVerified {
+		t.Fatal("invalid upstream email changed the bound account")
+	}
+	originalSubject := f.subject
+	f.subject = "another-subject"
+	f.email = strings.ToUpper(u.Email.String)
+	f.rejectLogin(t, "email_exists")
+	f.checkCounts(t, 1, 1)
+
+	f.a.SetOIDCSignupIssuer(nil)
+	f.rejectLogin(t, "registration")
+	// Check before the next same-device login replaces this session.
+	if w := f.request("GET", "/api/auth/me", "", session); w.Code != http.StatusOK {
+		t.Fatalf("removing signup permission invalidated an existing session: %d", w.Code)
+	}
+	f.subject = originalSubject
+	f.verified = false
+	again, _ := f.login(t)
+	if again.ID != u.ID {
+		t.Fatal("removing trust changed the identity")
+	}
+	f.c.AutoRegister = false
+	f.save(t)
+	again, _ = f.login(t)
+	if again.ID != u.ID {
+		t.Fatal("disabling signup changed the identity")
+	}
+	if _, err := f.st.DB().Exec("UPDATE users SET status='banned' WHERE id=?", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.rejectLogin(t, "account")
+	f.checkCounts(t, 1, 1)
+	f.admin(t)
 }

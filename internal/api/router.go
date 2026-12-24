@@ -16,6 +16,7 @@ import (
 	"qingzhou/internal/assets"
 	"qingzhou/internal/backup"
 	"qingzhou/internal/cfdns"
+	"qingzhou/internal/config"
 	"qingzhou/internal/mailer"
 	"qingzhou/internal/sbctl"
 	"qingzhou/internal/store"
@@ -41,6 +42,7 @@ type API struct {
 	serverTCPDial      func(context.Context, string, string) (net.Conn, error)
 	oauthSlots         chan struct{}
 	oauthFinalize      chan struct{}
+	oidcSignupIssuer   *config.OIDCSignupIssuer
 
 	st       *store.Store
 	secret   []byte
@@ -126,6 +128,9 @@ type API struct {
 
 // SetSSHKeyDir points the panel at the directory holding SSH private key files.
 func (a *API) SetSSHKeyDir(dir string) { a.sshKeyDir = dir }
+
+// SetOIDCSignupIssuer installs the optional host policy before serving requests.
+func (a *API) SetOIDCSignupIssuer(issuer *config.OIDCSignupIssuer) { a.oidcSignupIssuer = issuer }
 
 // SetThemesDir attaches the on-disk frontend theme bundle manager.
 func (a *API) SetThemesDir(dir, catalogURL string) {

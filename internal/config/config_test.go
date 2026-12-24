@@ -3,8 +3,47 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestOIDCSignupIssuer(t *testing.T) {
+	const key = "QZ_OIDC_SIGNUP_ISSUER"
+	const issuer = "https://sso.example.com:10443/application/o/qingzhou/"
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	if got := Load().OIDCSignupIssuer; got != nil || got.Matches(issuer) {
+		t.Fatal("enabled without a host policy")
+	}
+	for _, raw := range []string{
+		"", " \n\t", "sso.example.com", "http://sso.example.com", "https://", "https://user@sso.example.com",
+		"https://*.example.com", issuer + "*", issuer + "?a=b", issuer + "#", issuer + "a b",
+		issuer + "," + issuer, issuer + ";" + issuer, issuer + "\n" + issuer, issuer + " " + issuer,
+		"https://sso.example.com:", "https://sso.example.com:0", "https://sso.example.com:65536",
+		"https://sso.example.com:abc", issuer + strings.Repeat("a", 2048),
+	} {
+		t.Setenv(key, raw)
+		if Load().OIDCSignupIssuer != nil {
+			t.Errorf("accepted invalid issuer %q", raw)
+		}
+	}
+	t.Setenv(key, " \t"+issuer+"\n")
+	got := Load().OIDCSignupIssuer
+	t.Setenv(key, "https://other.example.com")
+	if !got.Matches(issuer) {
+		t.Fatal("issuer was normalized or reloaded after startup")
+	}
+	for _, different := range []string{
+		strings.TrimSuffix(issuer, "/"), issuer + "child", strings.ToUpper(issuer),
+		"https://sso.example.com:10443", "https://sso.example.com/application/o/qingzhou/",
+	} {
+		if got.Matches(different) {
+			t.Errorf("matched %q", different)
+		}
+	}
+}
 
 // The listen default decides whether a panel installed with no QZ_LISTEN is
 // reachable at all. It is pinned here because it is a deliberate choice rather

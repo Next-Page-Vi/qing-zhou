@@ -78,6 +78,8 @@ var immutableSettings = map[string]bool{
 	"relay_user_metering":         true, // per-user identities use the same explicit boundary
 	"traffic_cumulative_metering": true, // counter mode requires a controlled boundary
 	"oauth2_config":               true, // validated and saved atomically by the dedicated OAuth2 endpoint
+	"oidc_signup_issuer":          true, // deployment-only, never persisted in settings
+	"QZ_OIDC_SIGNUP_ISSUER":       true,
 	"jwt_secret":                  true, // never rotate the signing key through the API
 	"update_repo":                 true,
 	"upstream_oci_config":         true,
