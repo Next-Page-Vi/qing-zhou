@@ -29,6 +29,11 @@ type oauthFixture struct {
 	st               *store.Store
 	c                oauthConfig
 	server           *httptest.Server
+	router           http.Handler
+	discoveryIssuer  string
+	tokenIssuer      string
+	endpointOrigin   string
+	discoveryPath    string
 	nonce, challenge string
 	subject, email   string
 	verified         bool
@@ -47,16 +52,19 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &oauthFixture{a: a, st: st, subject: "center-user-1", email: "alice@example.com", verified: true}
+	f := &oauthFixture{a: a, st: st, router: a.Router(), subject: "center-user-1", email: "alice@example.com", verified: true}
 	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/.well-known/openid-configuration":
-			ep := f.server.URL
-			if f.fault == "foreign_endpoint" {
-				ep = "https://attacker.example"
-			}
-			json.NewEncoder(w).Encode(J{"issuer": f.server.URL, "authorization_endpoint": ep + "/oauth/authorize", "token_endpoint": ep + "/oauth/token", "jwks_uri": f.server.URL + "/jwks", "userinfo_endpoint": f.server.URL + "/oauth/userinfo", "response_types_supported": []string{"code"}, "id_token_signing_alg_values_supported": []string{"RS256"}, "code_challenge_methods_supported": []string{"S256"}})
+		case "/.well-known/openid-configuration", "/application/o/qingzhou/.well-known/openid-configuration":
+			f.discoveryPath = r.URL.Path
+			ep := f.endpointOrigin
+			json.NewEncoder(w).Encode(J{
+				"issuer": f.discoveryIssuer, "authorization_endpoint": ep + "/oauth/authorize",
+				"token_endpoint": ep + "/oauth/token", "jwks_uri": ep + "/jwks", "userinfo_endpoint": ep + "/oauth/userinfo",
+				"response_types_supported": []string{"code"}, "id_token_signing_alg_values_supported": []string{"RS256"},
+				"code_challenge_methods_supported": []string{"S256"},
+			})
 		case "/jwks":
 			json.NewEncoder(w).Encode(J{"keys": []J{{"kty": "RSA", "kid": "test", "use": "sig", "alg": "RS256", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}})
 		case "/oauth/token":
@@ -67,7 +75,7 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 				http.Error(w, "bad exchange", 400)
 				return
 			}
-			claims := jwt.MapClaims{"iss": f.server.URL, "aud": f.c.ClientID, "sub": f.subject, "exp": time.Now().Add(time.Minute).Unix(), "iat": time.Now().Unix(), "nonce": f.nonce, "at_hash": accessHash("access-token")}
+			claims := jwt.MapClaims{"iss": f.tokenIssuer, "aud": f.c.ClientID, "sub": f.subject, "exp": time.Now().Add(time.Minute).Unix(), "iat": time.Now().Unix(), "nonce": f.nonce, "at_hash": accessHash("access-token")}
 			switch f.fault {
 			case "reauth":
 				claims["auth_time"] = time.Now().Unix()
@@ -106,6 +114,7 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 	}))
 	t.Cleanup(f.server.Close)
 	a.sourceClient = f.server.Client()
+	f.discoveryIssuer, f.tokenIssuer, f.endpointOrigin = f.server.URL, f.server.URL, f.server.URL
 	f.c = oauthConfig{Enabled: true, Name: "认证中心", Issuer: f.server.URL, ClientID: "qingzhou", ClientSecret: "client-secret", RedirectURL: "https://panel.example/api/auth/oauth2/callback", AutoRegister: true}
 	f.save(t)
 	st.SetSetting("register_mode", "open")
@@ -127,12 +136,20 @@ func (f *oauthFixture) save(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func (f *oauthFixture) request(method, path, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "https://panel.example"+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	for _, c := range cookies {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, r)
+	return w
+}
+
 func (f *oauthFixture) start(t *testing.T) (string, *http.Cookie) {
 	t.Helper()
-	r := httptest.NewRequest("POST", "https://panel.example/api/auth/oauth2/start", strings.NewReader("{}"))
-	r.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	f.a.handleOAuthStart(w, r)
+	w := f.request("POST", "/api/auth/oauth2/start", "{}")
 	if w.Code != 200 {
 		t.Fatalf("start: %d %s", w.Code, w.Body.String())
 	}
@@ -158,14 +175,99 @@ func (f *oauthFixture) start(t *testing.T) (string, *http.Cookie) {
 	return q.Get("state"), cookies[0]
 }
 func (f *oauthFixture) callback(state string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("GET", f.c.RedirectURL+"?code=single-use-code&state="+url.QueryEscape(state), nil)
-	for _, c := range cookies {
-		r.AddCookie(c)
-	}
-	w := httptest.NewRecorder()
-	f.a.handleOAuthCallback(w, r)
-	return w
+	return f.request("GET", oauthCallbackPath+"?code=single-use-code&state="+url.QueryEscape(state), "", cookies...)
 }
+
+func oauthSessionCookie(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range w.Result().Cookies() {
+		if c.Name == cookieName {
+			return c
+		}
+	}
+	t.Fatal("no login cookie")
+	return nil
+}
+
+func (f *oauthFixture) admin(t *testing.T) (int64, *http.Cookie) {
+	t.Helper()
+	hash, err := auth.HashPassword("test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := f.st.CreateUser(store.NewUser{Username: "operator", PasswordHash: hash, Role: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := f.request("POST", "/api/auth/login", `{"username":"operator","password":"test-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("local admin login: %d %s", w.Code, w.Body)
+	}
+	return uid, oauthSessionCookie(t, w)
+}
+
+func TestOAuthExactIssuer(t *testing.T) {
+	f := newOAuthFixture(t)
+	_, admin := f.admin(t)
+	const path = "/api/admin/oauth2"
+	issuer := f.server.URL + "/application/o/qingzhou/"
+	f.discoveryIssuer, f.tokenIssuer = issuer, issuer
+	f.c.Issuer = "  " + issuer + "  "
+	body, err := json.Marshal(f.c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.request("PUT", path, string(body), admin); w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	w := f.request("GET", path, "", admin)
+	var saved struct{ Data oauthConfig }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &saved) != nil || saved.Data.Issuer != issuer {
+		t.Fatalf("issuer did not round trip: %d %s", w.Code, w.Body)
+	}
+	body, err = json.Marshal(saved.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w = f.request("POST", path+"/test", string(body), admin); w.Code != http.StatusOK {
+		t.Fatalf("discovery: %d %s", w.Code, w.Body)
+	}
+	if f.discoveryPath != "/application/o/qingzhou/.well-known/openid-configuration" {
+		t.Fatalf("discovery path = %q", f.discoveryPath)
+	}
+	state, cookie := f.start(t)
+	w = f.callback(state, cookie)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "https://panel.example/#/oauth2/callback" {
+		t.Fatalf("callback: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	claims, err := auth.Parse(f.a.secret, oauthSessionCookie(t, w).Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := f.st.DB().QueryRow("SELECT issuer FROM oauth_identities WHERE user_id=? AND subject=?", claims.UserID, f.subject).Scan(&stored); err != nil || stored != issuer {
+		t.Fatalf("stored issuer = %q, %v", stored, err)
+	}
+
+	withoutSlash := strings.TrimSuffix(issuer, "/")
+	f.discoveryIssuer = withoutSlash
+	if w = f.request("POST", path+"/test", string(body), admin); w.Code != http.StatusBadRequest {
+		t.Fatalf("accepted discovery issuer without slash: %d", w.Code)
+	}
+	f.discoveryIssuer, f.tokenIssuer = issuer, withoutSlash
+	state, cookie = f.start(t)
+	if loc := f.callback(state, cookie).Header().Get("Location"); !strings.Contains(loc, "error=provider") {
+		t.Fatalf("accepted token issuer without slash: %s", loc)
+	}
+	f.tokenIssuer = issuer
+	state, cookie = f.start(t)
+	f.c.Issuer = withoutSlash
+	f.save(t)
+	if loc := f.callback(state, cookie).Header().Get("Location"); !strings.Contains(loc, "error=state") {
+		t.Fatalf("issuer change did not invalidate state: %s", loc)
+	}
+}
+
 func TestOAuthLoginAndReplay(t *testing.T) {
 	f := newOAuthFixture(t)
 	state, cookie := f.start(t)
@@ -173,15 +275,7 @@ func TestOAuthLoginAndReplay(t *testing.T) {
 	if w.Code != 303 || strings.Contains(w.Header().Get("Location"), "error=") {
 		t.Fatalf("callback %d %s", w.Code, w.Header().Get("Location"))
 	}
-	var login *http.Cookie
-	for _, c := range w.Result().Cookies() {
-		if c.Name == cookieName {
-			login = c
-		}
-	}
-	if login == nil {
-		t.Fatal("no login cookie")
-	}
+	login := oauthSessionCookie(t, w)
 	claims, err := auth.Parse(f.a.secret, login.Value)
 	if err != nil {
 		t.Fatal(err)
@@ -399,11 +493,11 @@ func TestOAuthConfigurationAndTransport(t *testing.T) {
 			t.Fatal("accepted unsafe issuer")
 		}
 	}
-	f.fault = "foreign_endpoint"
+	f.endpointOrigin = "https://attacker.example"
 	if _, _, _, err := f.a.discoverOAuth(context.Background(), f.c); err == nil {
 		t.Fatal("accepted foreign token endpoint")
 	}
-	f.fault = ""
+	f.endpointOrigin = f.server.URL
 	req := httptest.NewRequest("POST", "/", strings.NewReader("{}"))
 	w = httptest.NewRecorder()
 	f.a.handleOAuthStart(w, req)
@@ -502,20 +596,9 @@ func TestOAuthExplicitBinding(t *testing.T) {
 
 func TestOAuthAdminLivePermissionsAndAtomicConfig(t *testing.T) {
 	f := newOAuthFixture(t)
-	uid, err := f.st.CreateUser(store.NewUser{Username: "operator", PasswordHash: "!unset", Role: "admin"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.st.CreateSession(uid, "admin-session", "test", "test")
-	token, _ := auth.Issue(f.a.secret, uid, "admin", "admin-session", time.Hour)
-	router := f.a.Router()
+	uid, admin := f.admin(t)
 	request := func(method, body string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, "https://panel.example/api/admin/oauth2", strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer "+token)
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, r)
-		return w
+		return f.request(method, "/api/admin/oauth2", body, admin)
 	}
 	if w := request("GET", ""); w.Code != 200 {
 		t.Fatalf("admin denied %d", w.Code)
