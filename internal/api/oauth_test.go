@@ -27,20 +27,21 @@ import (
 // Models the authentication-center project's RS256, nonce, S256, basic client
 // authentication and userinfo contract without requiring its live database.
 type oauthFixture struct {
-	a                *API
-	st               *store.Store
-	c                oauthConfig
-	server           *httptest.Server
-	router           http.Handler
-	discoveryIssuer  string
-	tokenIssuer      string
-	endpointOrigin   string
-	discoveryPath    string
-	nonce, challenge string
-	subject, email   string
-	verified         bool
-	fault            string
-	exchanges        int
+	a                 *API
+	st                *store.Store
+	c                 oauthConfig
+	server            *httptest.Server
+	router            http.Handler
+	discoveryIssuer   string
+	tokenIssuer       string
+	endpointOrigin    string
+	discoveryPath     string
+	nonce, challenge  string
+	subject, email    string
+	preferredUsername *string
+	verified          bool
+	fault             string
+	exchanges         int
 }
 type oauthRoundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -113,11 +114,16 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 				subject = "different-user"
 			}
 			info := J{"sub": subject, "name": "Admin From Center", "role": "admin", "email": f.email, "email_verified": f.verified}
+			if f.preferredUsername != nil {
+				info["preferred_username"] = *f.preferredUsername
+			}
 			switch f.fault {
 			case "missing_email":
 				delete(info, "email")
 			case "missing_verified":
 				delete(info, "email_verified")
+			case "invalid_username":
+				info["preferred_username"] = []string{"unexpected"}
 			}
 			json.NewEncoder(w).Encode(info)
 		default:
@@ -539,6 +545,9 @@ func TestOAuthExplicitBinding(t *testing.T) {
 	for _, mode := range []string{"success", "password", "session", "already_bound"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newOAuthFixture(t)
+			f.signupPolicy(t, "closed", f.c.Issuer)
+			name := "external-name"
+			f.preferredUsername = &name
 			hash, _ := auth.HashPassword("local-password")
 			uid, err := f.st.CreateUser(store.NewUser{Username: "local", PasswordHash: hash, Role: "admin"})
 			if err != nil {
@@ -600,6 +609,12 @@ func TestOAuthExplicitBinding(t *testing.T) {
 			binding, _ := f.st.OAuthIdentityForUser(uid, f.c.Issuer)
 			if mode == "success" && (binding == nil || !binding.Provisioned) {
 				t.Fatal("binding missing")
+			}
+			if mode == "success" {
+				u, _ := f.login(t)
+				if u.ID != uid || u.Remark != "" || u.Role != "admin" {
+					t.Fatal("OIDC login changed the explicitly bound local account")
+				}
 			}
 			if mode != "success" && binding != nil {
 				t.Fatal("binding changed on failure")
@@ -1011,4 +1026,235 @@ func TestOAuthTrustedSignupExistingIdentity(t *testing.T) {
 	f.rejectLogin(t, "account")
 	f.checkCounts(t, 1, 1)
 	f.admin(t)
+}
+
+func TestOAuthSignupRemark(t *testing.T) {
+	plain, chinese, space := "alice", " \t小舟 用户\n", " \t "
+	long := strings.Repeat("舟", 199) + "𠀀超长"
+	for _, tc := range []struct {
+		name  string
+		claim *string
+		want  string
+	}{
+		{"trusted", &plain, "alice"},
+		{"chinese", &chinese, "小舟 用户"},
+		{"long", &long, strings.Repeat("舟", 199) + "𠀀"},
+		{"missing", nil, ""},
+		{"blank", &space, ""},
+		{"invalid_username", nil, ""},
+		{"default_open", &plain, ""},
+		{"untrusted_open", &plain, ""},
+		{"trusted_open", &plain, "alice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOAuthFixture(t)
+			switch tc.name {
+			case "default_open":
+				// The fixture starts with open registration and no host policy.
+			case "untrusted_open":
+				f.signupPolicy(t, "open", "https://another.example.com")
+			case "trusted_open":
+				f.signupPolicy(t, "open", f.c.Issuer)
+			default:
+				f.signupPolicy(t, "closed", f.c.Issuer)
+			}
+			f.preferredUsername = tc.claim
+			if tc.name == "invalid_username" {
+				f.fault = tc.name
+			}
+			u, _ := f.login(t)
+			if u.Remark != tc.want || u.Nickname != "" || !strings.HasPrefix(u.Username, "oauth_") ||
+				u.PasswordHash != "!oauth2" || u.Role != "user" || u.ClientName.String != "qz_"+u.Username {
+				t.Fatalf("unexpected account %q with remark %q", u.Username, u.Remark)
+			}
+		})
+	}
+}
+
+func TestOAuthRemarkOnlyOnInsert(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.signupPolicy(t, "closed", f.c.Issuer)
+	_, admin := f.admin(t)
+	name := "operator" // Also the local admin's login name. It must never select that account.
+	f.preferredUsername = &name
+	u, _ := f.login(t)
+	if u.Remark != name || u.Role != "user" || u.Username == name {
+		t.Fatal("upstream username selected the wrong identity")
+	}
+	name = "renamed"
+	again, _ := f.login(t)
+	if again.ID != u.ID || again.Remark != u.Remark {
+		t.Fatal("upstream rename overwrote the initial remark")
+	}
+	for _, remark := range []string{"管理员备注", ""} {
+		w := f.request("PUT", "/api/admin/users/"+itoa(u.ID), fmt.Sprintf(`{"remark":%q}`, remark), admin)
+		if w.Code != http.StatusOK {
+			t.Fatalf("edit remark: %d %s", w.Code, w.Body)
+		}
+		again, _ = f.login(t)
+		if again.ID != u.ID || again.Remark != remark {
+			t.Fatal("login overwrote the administrator's edit")
+		}
+	}
+	f.checkCounts(t, 2, 1)
+}
+
+func TestOAuthTrustedSignupResumesProvisioning(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.signupPolicy(t, "closed", f.c.Issuer)
+	if err := f.st.SetSetting("signup_bonus_points", "17"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.SetSetting("default_traffic", "4096"); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupt after the welcome grant has landed, before marking provisioning complete.
+	if _, err := f.st.DB().Exec(`CREATE TRIGGER interrupt_signup BEFORE UPDATE OF provisioned ON oauth_identities
+		WHEN NEW.provisioned=1 BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	name := "initial"
+	f.preferredUsername = &name
+	f.rejectLogin(t, "server")
+	f.checkCounts(t, 1, 1)
+	before, err := f.st.UserByEmail(f.email)
+	if err != nil || before == nil || before.Points != 17 || before.TrafficLimit != 4096 || !before.SubToken.Valid {
+		t.Fatalf("missing durable account or signup grant: %v", err)
+	}
+	binding, err := f.st.OAuthIdentityForUser(before.ID, f.c.Issuer)
+	if err != nil || binding == nil || binding.Provisioned {
+		t.Fatalf("expected unfinished provisioning: %v", err)
+	}
+	if _, err := f.st.DB().Exec("DROP TRIGGER interrupt_signup"); err != nil {
+		t.Fatal(err)
+	}
+	// Recovery must also work with a nil signup candidate after trust is removed.
+	f.a.SetOIDCSignupIssuer(nil)
+	name = "after-interruption"
+	after, _ := f.login(t)
+	f.checkCounts(t, 1, 1)
+	if after.ID != before.ID || after.SubToken != before.SubToken || after.ClientUUID != before.ClientUUID ||
+		after.ClientSecret != before.ClientSecret || after.Points != 17 || after.TrafficLimit != 4096 || after.Remark != "initial" {
+		t.Fatal("recovery replaced existing data or repeated signup grants")
+	}
+	binding, err = f.st.OAuthIdentityForUser(after.ID, f.c.Issuer)
+	if err != nil || binding == nil || !binding.Provisioned {
+		t.Fatalf("provisioning did not finish: %v", err)
+	}
+	var grants int
+	if err := f.st.DB().QueryRow("SELECT count(*) FROM user_plans WHERE user_id=? AND package_id=?", after.ID, store.WelcomePackageID).Scan(&grants); err != nil || grants != 1 {
+		t.Fatalf("welcome grants = %d, %v", grants, err)
+	}
+}
+
+func TestOAuthTrustedSignupManualPlan(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.signupPolicy(t, "closed", f.c.Issuer)
+	for key, value := range map[string]string{
+		"default_traffic": "0", "signup_bonus_points": "0", "node_host_override": "node.example.com",
+	} {
+		if err := f.st.SetSetting(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both nodes exist before signup. Only the first belongs to the granted plan.
+	pkg, err := f.st.CreatePackage(store.Package{Type: "plan", Name: "试用", DurationDays: 30, TrafficBytes: 1 << 30, Stock: -1, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tag := range []string{"assigned", "unassigned"} {
+		gid, err := f.st.CreateGroup(store.NodeGroup{Name: tag})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.SaveSbInbound(&store.SbInbound{Type: "vless", Tag: tag, Listen: "::", ListenPort: 8443 + i, Options: "{}", Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.CreateNode(store.Node{Type: "self_built", Name: tag, Protocol: "vless", InboundTag: tag, Enabled: true, GroupIDs: []int64{gid}}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := f.st.SetPlanGroups(pkg, []int64{gid}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	name := "only-in-admin-remark"
+	f.preferredUsername = &name
+	u, session := f.login(t)
+	f.checkCounts(t, 1, 1)
+	if u.Remark != name || u.Points != 0 || u.TrafficLimit != 0 || !u.SubToken.Valid {
+		t.Fatal("unexpected initial account or signup grant")
+	}
+	for _, path := range []string{"/api/auth/me", "/api/user/profile", "/api/user/subscription"} {
+		w := f.request("GET", path, "", session)
+		if w.Code != 200 || strings.Contains(w.Body.String(), name) || strings.Contains(w.Body.String(), `"remark"`) {
+			t.Fatalf("unexpected response or leaked admin note at %s: %d", path, w.Code)
+		}
+	}
+	subscription := func() string {
+		t.Helper()
+		w := f.request("GET", "/sub/"+u.SubToken.String+"?format=base64", "")
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(w.Body.String()))
+		if w.Code != http.StatusOK || err != nil || strings.Contains(string(raw), name) {
+			t.Fatalf("unexpected subscription response or leaked admin note: %d %v", w.Code, err)
+		}
+		return string(raw)
+	}
+	if subscription() != "" {
+		t.Fatal("account with no grant or free group received proxy nodes")
+	}
+	_, admin := f.admin(t)
+	w := f.request("GET", "/api/admin/users?page=1&q="+url.QueryEscape(name), "", admin)
+	var result struct {
+		Data struct {
+			Items []struct {
+				ID     int64
+				Remark string
+			}
+			Total int
+		}
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Data.Total != 1 ||
+		len(result.Data.Items) != 1 || result.Data.Items[0].ID != u.ID || result.Data.Items[0].Remark != name {
+		t.Fatalf("admin remark search did not find the account: %d", w.Code)
+	}
+	f.a.SetSbController(sbctl.New(f.st, oauthTestApplier{}, nil, "{}", ""))
+	w = f.request("POST", "/api/admin/users/"+itoa(u.ID)+"/assign-plan", fmt.Sprintf(`{"package_id":%d}`, pkg), admin)
+	if w.Code != http.StatusOK {
+		t.Fatalf("assign plan: %d %s", w.Code, w.Body)
+	}
+	byTag, err := f.st.BuildUsersByTag(time.Now().Unix())
+	if err != nil || len(byTag["assigned"]) != 1 || len(byTag["unassigned"]) != 0 {
+		t.Fatalf("unexpected node access after assignment: %v", err)
+	}
+	cfg, err := f.st.BuildSingboxConfig("{}", "", byTag)
+	if err != nil || !strings.Contains(string(cfg), byTag["assigned"][0].UUID) || strings.Contains(string(cfg), name) {
+		t.Fatalf("missing node credential or leaked admin note: %v", err)
+	}
+	if err := f.st.AddBucketUsage(byTag["assigned"][0].Name, 123, 456); err != nil {
+		t.Fatal(err)
+	}
+	granted, err := f.st.UserByID(u.ID)
+	if err != nil || granted == nil || granted.UsedUp != 123 || granted.UsedDown != 456 || granted.SubToken != u.SubToken {
+		t.Fatalf("assignment changed the subscription token or traffic was not recorded: %v", err)
+	}
+	if granted.ClientUUID != u.ClientUUID || granted.ClientSecret != u.ClientSecret {
+		t.Log("existing assign-plan path provisioned new node credentials on first assignment")
+	}
+	again, _ := f.login(t)
+	f.checkCounts(t, 2, 1)
+	if again.ID != u.ID || again.SubToken != u.SubToken || again.UsedUp != granted.UsedUp || again.UsedDown != granted.UsedDown ||
+		again.ClientUUID != granted.ClientUUID || again.ClientSecret != granted.ClientSecret || again.Points != 0 {
+		t.Fatal("repeat login changed the account, credentials, points or traffic")
+	}
+	var plans int
+	if err := f.st.DB().QueryRow("SELECT count(*) FROM user_plans WHERE user_id=? AND kind='plan' AND package_id=?", u.ID, pkg).Scan(&plans); err != nil || plans != 1 {
+		t.Fatalf("granted plans = %d, %v", plans, err)
+	}
+	link, err := url.Parse(subscription())
+	if err != nil || link.Scheme != "vless" || link.Host != "node.example.com:8443" || link.Fragment != "assigned" || link.User.Username() != again.ClientUUID.String {
+		t.Fatalf("subscription did not contain exactly the assigned node: %v", err)
+	}
 }

@@ -54,8 +54,10 @@ func TestOAuthStateAtomicConsumption(t *testing.T) {
 func TestOAuthIdentityTransactionAndDeletion(t *testing.T) {
 	st := openMigrated(t)
 	ctx := context.Background()
-	nu := &NewUser{Username: "oauth_alice", Email: "alice@example.com", PasswordHash: "!oauth2", SubToken: "sub"}
-	st.db.Exec(`CREATE TRIGGER fail_oauth BEFORE INSERT ON oauth_identities BEGIN SELECT RAISE(ABORT,'injected'); END`)
+	nu := &NewUser{Username: "oauth_alice", Email: "alice@example.com", PasswordHash: "!oauth2", SubToken: "sub", Remark: "初始备注"}
+	if _, err := st.db.Exec(`CREATE TRIGGER fail_oauth BEFORE INSERT ON oauth_identities BEGIN SELECT RAISE(ABORT,'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := st.OAuthLoginUser(ctx, "https://issuer", "alice", nu, true, "uuid", "secret"); err == nil {
 		t.Fatal("expected failure")
 	}
@@ -63,14 +65,22 @@ func TestOAuthIdentityTransactionAndDeletion(t *testing.T) {
 	if err != nil || user != nil {
 		t.Fatal("orphan account after transaction failure")
 	}
-	st.db.Exec(`DROP TRIGGER fail_oauth`)
+	if _, err := st.db.Exec(`DROP TRIGGER fail_oauth`); err != nil {
+		t.Fatal(err)
+	}
 	id, needs, err := st.OAuthLoginUser(ctx, "https://issuer", "alice", nu, true, "uuid", "secret")
 	if err != nil || !needs {
 		t.Fatalf("create: %v", err)
 	}
-	again, needs, err := st.OAuthLoginUser(ctx, "https://issuer", "alice", nil, false, "changed", "changed")
+	nu.Remark = "changed"
+	nu.SubToken = "changed"
+	again, needs, err := st.OAuthLoginUser(ctx, "https://issuer", "alice", nu, true, "changed", "changed")
 	if err != nil || again != id || !needs {
 		t.Fatal("incomplete provisioning could not resume")
+	}
+	user, err = st.UserByID(id)
+	if err != nil || user == nil || user.Remark != "初始备注" || user.SubToken.String != "sub" || user.ClientUUID.String != "uuid" || user.ClientSecret.String != "secret" {
+		t.Fatalf("resuming provisioning changed user data: %v", err)
 	}
 	if err = st.MarkOAuthProvisioned(ctx, "https://issuer", "alice"); err != nil {
 		t.Fatal(err)

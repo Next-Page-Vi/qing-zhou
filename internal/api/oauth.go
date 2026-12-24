@@ -543,6 +543,15 @@ func (a *API) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 			if email != nil {
 				nu.Email = *email
 			}
+			if trustedIssuerMatches {
+				var profile struct {
+					PreferredUsername *string `json:"preferred_username"`
+				}
+				// This optional hint is only used by the new-user INSERT.
+				if info.Claims(&profile) == nil && profile.PreferredUsername != nil {
+					nu.Remark = truncateRunesAPI(strings.TrimSpace(*profile.PreferredUsername), maxRemarkRunes)
+				}
+			}
 		}
 	}
 	cr, err := idgen.NewCredentials()
