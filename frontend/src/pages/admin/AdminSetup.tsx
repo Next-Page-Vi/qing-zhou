@@ -188,7 +188,7 @@ export function AdminSetup() {
           <h2 className="font-semibold">入站「{saved.tag}」已保存</h2>
           {!saved.enabled&&<p className="text-sm">入站当前停用，不会提供服务。启用前请检查证书、防火墙及节点授权。</p>}
           <Button size="sm" variant="outline" disabled={busy} onClick={verify}>校验当前服务器配置</Button>
-          {check&&<div role="status" className="space-y-1 text-sm"><p>{check.stage==='no-binary'?'只完成结构检查，未执行 sing-box 校验。':check.ok?'服务器配置通过校验；不代表已下发或客户端可达。':'服务器配置未通过校验。'}</p>{check.warnings?.map((warning,i)=><p key={i}>{warning}</p>)}</div>}
+          {check&&<div role="status" className="space-y-1 text-sm"><p>{(check.stage==='no-binary'||check.stage==='local-disabled')?'只完成结构检查，未执行 sing-box 校验。':check.ok?'服务器配置通过校验；不代表已下发或客户端可达。':'服务器配置未通过校验。'}</p>{check.warnings?.map((warning,i)=><p key={i}>{warning}</p>)}</div>}
           <div className="flex flex-wrap gap-3 text-sm"><Link className="underline" to="/admin/nodes">去节点管理绑定</Link><Link className="underline" to="/admin/singbox">查看入站配置</Link><Button variant="outline" size="sm" onClick={()=>start(false)}>再配一个</Button></div>
         </section>}
         {step<3&&<footer className="flex flex-wrap justify-between gap-2 border-t pt-3">

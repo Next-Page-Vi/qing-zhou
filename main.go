@@ -87,10 +87,9 @@ func main() {
 	defer cancel()
 	app.StartRemoteBackups(ctx)
 
-	// Native sing-box controller (B2): always active; config/listen/unit
-	// are overridable via env or DB settings.
+	// Remote management remains active even on panel-only installations.
 	ctrl := buildSbController(st, app, cfg.SSHKeyDir)
-	log.Printf("native sing-box enabled (controller managing config + stats)")
+	log.Printf("sing-box controller: local management enabled=%t", st.LocalSingboxEnabled())
 	// Track the controller loop so shutdown can wait for its in-flight rebuild to
 	// finish before the deferred st.Close() runs — otherwise a stats/rebuild query
 	// can race a closed DB ("database is closed").
@@ -197,13 +196,8 @@ func buildSbController(st *store.Store, app *api.API, sshKeyDir string) *sbctl.C
 	unit := get("QZ_SINGBOX_UNIT", "sb_systemd_unit", "sing-box")
 	base := get("", "sb_base_config", singbox.DefaultBaseConfig)
 
-	// Local process manager (for this host). Auto-detect the sing-box binary
-	// path: env var → common install paths → PATH lookup.
-	bin := sbproc.FindSingBoxBin()
-	if bin == "" {
-		bin = "sing-box" // last resort: rely on PATH at exec time
-	}
-	mgr := sbproc.New(bin, configPath, sbproc.SystemdReload(unit))
+	// Resolve the binary only when local management actually needs it.
+	mgr := sbproc.New(sbproc.FindSingBoxBin, configPath, sbproc.SystemdReload(unit))
 	stats := sbstats.New(v2rayListen)
 
 	// Remote manager for SSH-based servers. Pin each server's SSH host key on

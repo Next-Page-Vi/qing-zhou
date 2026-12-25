@@ -5,6 +5,15 @@ import (
 	"strconv"
 )
 
+const SettingLocalSingboxEnabled = "singbox_local_enabled"
+
+// LocalSingboxEnabled is independent of host monitoring and subscription data.
+// Only an explicit opt-in permits the controller to touch the local service.
+func (s *Store) LocalSingboxEnabled() bool {
+	value, err := s.GetSetting(SettingLocalSingboxEnabled)
+	return err == nil && value == "true"
+}
+
 // GetSetting returns the value for key, or "" if the key is absent.
 // Secret keys are transparently decrypted. Backed by an in-memory cache that
 // is invalidated on any settings write in this process. Another process

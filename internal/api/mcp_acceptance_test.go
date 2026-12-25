@@ -929,6 +929,9 @@ func issueCodes(t *testing.T, raw string) map[string]string {
 
 func TestMCP_DiagnosePanelFaults(t *testing.T) {
 	h := newMCPHarness(t)
+	if err := h.st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.st.SaveSbInbound(&store.SbInbound{
 		Type: "vless", Tag: "orphan-vless", ListenPort: 443, Enabled: true, Options: "{}",
 	}); err != nil {
@@ -1029,8 +1032,9 @@ func TestMCP_QuickSetupAndProvision(t *testing.T) {
 	h := newMCPHarness(t)
 	cs := h.session(t, h.preset(t, "ops", "mcp-admin"))
 	mustCall(t, cs, "update_settings", map[string]any{"settings": map[string]any{
-		"public_base": "https://panel.example.test",
-		"site_name":   "一键",
+		store.SettingLocalSingboxEnabled: "true",
+		"public_base":                    "https://panel.example.test",
+		"site_name":                      "一键",
 	}})
 	raw := mustCall(t, cs, "quick_setup_node", map[string]any{
 		"protocol":  "vless",

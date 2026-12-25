@@ -315,6 +315,10 @@ func (a *API) handleAdminTestServer(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "未配置 SSH 密钥或密码，无法连接")
 		return
 	}
+	if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(sv.Host) {
+		fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
+		return
+	}
 
 	// Exercise the exact auth + connection path used for real config
 	// deployment, so a passing test guarantees deployment can connect too.
@@ -374,6 +378,10 @@ func (a *API) handleAdminClearServerHostKey(w http.ResponseWriter, r *http.Reque
 		fail(w, http.StatusNotFound, "服务器不存在")
 		return
 	}
+	if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(sv.Host) {
+		fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
+		return
+	}
 	if err := a.st.SetServerHostKey(id, ""); err != nil {
 		fail(w, http.StatusInternalServerError, "清除失败")
 		return
@@ -419,6 +427,10 @@ func (a *API) handleAdminRebuildServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.sbctl.RebuildServer(int64(id)); err != nil {
+		if errors.Is(err, sbctl.ErrLocalSingboxDisabled) {
+			fail(w, http.StatusConflict, err.Error())
+			return
+		}
 		fail(w, http.StatusBadGateway, "重建失败: "+err.Error())
 		return
 	}
@@ -449,6 +461,10 @@ func (a *API) handleAdminRetryServerRebuild(w http.ResponseWriter, r *http.Reque
 		}
 		if !sv.Enabled {
 			fail(w, http.StatusConflict, "请先启用这台服务器再重试。")
+			return
+		}
+		if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(sv.Host) {
+			fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
 			return
 		}
 	}

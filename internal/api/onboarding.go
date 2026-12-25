@@ -43,17 +43,11 @@ func (a *API) handleAdminOnboarding(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	active := map[int64]string{}
 	for _, server := range servers {
-		if server.Enabled {
+		if a.managesServerSingbox(server) {
 			active[server.ID] = server.Name
 		}
 	}
-	localUsed := false
-	for _, inbound := range inbounds {
-		if inbound.Enabled && inbound.ServerID == store.LocalNodeID {
-			localUsed = true
-		}
-	}
-	if localUsed || (len(active) == 0 && observed[store.LocalNodeID] != nil) {
+	if a.st.LocalSingboxEnabled() {
 		active[store.LocalNodeID] = store.LocalNodeName
 	}
 	ids := make([]int64, 0, len(active))
@@ -105,7 +99,7 @@ func (a *API) handleAdminOnboarding(w http.ResponseWriter, r *http.Request) {
 	if https {
 		panelDetail = "已配置 HTTPS 访问地址；清单不代替外网连通性和证书验证。"
 	}
-	serverDetail := "添加服务器或在面板本机安装 sing-box，再到服务器页重新检测。"
+	serverDetail := "添加远程服务器，或在「采集与同步」开启本机 sing-box 托管，再到服务器页重新检测。"
 	if connected {
 		serverDetail = "至少一台启用节点近期完成 sing-box 检测。"
 	}

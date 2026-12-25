@@ -188,6 +188,10 @@ func (a *API) handleAdminAcmeCert(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "在线申请当前仅支持本机；远程服务器请在该机器上用 acme.sh 申请后粘贴证书，或用自签")
 		return
 	}
+	if !a.st.LocalSingboxEnabled() {
+		fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
+		return
+	}
 	method := acmesh.Method(strings.TrimSpace(req.Method))
 	if method == "" {
 		method = acmesh.MethodHTTP01
@@ -1557,7 +1561,10 @@ func (a *API) handleAdminSbResync(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "无效的服务器 ID")
 		return
 	}
-	a.sbctl.ScheduleRebuildServer(*req.ServerID)
+	if err := a.sbctl.ScheduleRebuildServer(*req.ServerID); err != nil {
+		fail(w, http.StatusConflict, err.Error())
+		return
+	}
 	ok(w, J{"queued": *req.ServerID})
 }
 
@@ -1999,11 +2006,19 @@ func (a *API) handleAdminSbPreview(w http.ResponseWriter, r *http.Request) {
 // Always returns 200 with {ok,stage,output,...}; ok=false means "config has a
 // problem", not "the request failed".
 func (a *API) handleAdminSbCheck(w http.ResponseWriter, r *http.Request) {
-	serverID := atoi(r.URL.Query().Get("server_id"))
+	result, err := a.runSingboxConfigCheck(r.Context(), atoi(r.URL.Query().Get("server_id")))
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "配置校验失败")
+		return
+	}
+	ok(w, result)
+}
+
+// Both HTTP and MCP validate previews on the panel host, even for remote targets.
+func (a *API) runSingboxConfigCheck(ctx context.Context, serverID int64) (J, error) {
 	cfg, err := a.buildPreviewConfig(serverID)
 	if err != nil {
-		ok(w, J{"ok": false, "stage": "generate", "output": "生成配置失败：" + err.Error()})
-		return
+		return J{"ok": false, "stage": "generate", "output": "生成配置失败：" + err.Error()}, nil
 	}
 
 	// Structural sanity + a couple of panel-level lints that don't need the
@@ -2016,8 +2031,7 @@ func (a *API) handleAdminSbCheck(w http.ResponseWriter, r *http.Request) {
 		Outbounds []json.RawMessage `json:"outbounds"`
 	}
 	if err := json.Unmarshal(cfg, &doc); err != nil {
-		ok(w, J{"ok": false, "stage": "json", "output": "生成的配置不是合法 JSON：" + err.Error()})
-		return
+		return J{"ok": false, "stage": "json", "output": "生成的配置不是合法 JSON：" + err.Error()}, nil
 	}
 	var warnings []string
 	if len(doc.Inbounds) == 0 {
@@ -2034,40 +2048,42 @@ func (a *API) handleAdminSbCheck(w http.ResponseWriter, r *http.Request) {
 		seen[ib.ListenPort] = ib.Tag
 	}
 
-	base := J{"inbounds": len(doc.Inbounds), "outbounds": len(doc.Outbounds), "warnings": warnings}
+	base := J{"server_id": serverID, "inbounds": len(doc.Inbounds), "outbounds": len(doc.Outbounds), "warnings": warnings}
 
+	if !a.st.LocalSingboxEnabled() {
+		base["ok"] = len(warnings) == 0
+		base["stage"] = "local-disabled"
+		base["output"] = "未托管本机 sing-box，仅完成配置结构检查。"
+		return base, nil
+	}
 	bin := sbproc.FindSingBoxBin()
 	if bin == "" {
 		base["ok"] = len(warnings) == 0
 		base["stage"] = "no-binary"
 		base["output"] = "未找到 sing-box 可执行文件，仅校验了 JSON 结构（未做 sing-box check）。可设置 QZ_SINGBOX_BIN 或把 sing-box 装到 PATH 后重试。"
-		ok(w, base)
-		return
+		return base, nil
 	}
 
 	tmp, err := os.CreateTemp("", "qz-precheck-*.json")
 	if err != nil {
-		fail(w, http.StatusInternalServerError, "创建临时文件失败")
-		return
+		return nil, fmt.Errorf("创建临时文件失败: %w", err)
 	}
 	path := tmp.Name()
 	defer os.Remove(path)
 	if _, err := tmp.Write(cfg); err != nil {
 		tmp.Close()
-		fail(w, http.StatusInternalServerError, "写入临时文件失败")
-		return
+		return nil, fmt.Errorf("写入临时文件失败: %w", err)
 	}
 	tmp.Close()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	out, cerr := exec.CommandContext(ctx, bin, "check", "-c", path).CombinedOutput()
 	base["stage"] = "check"
 	if cerr != nil {
 		base["ok"] = false
 		base["output"] = strings.TrimSpace(string(out) + "\n" + cerr.Error())
-		ok(w, base)
-		return
+		return base, nil
 	}
 	base["ok"] = len(warnings) == 0
 	msg := strings.TrimSpace(string(out))
@@ -2075,7 +2091,7 @@ func (a *API) handleAdminSbCheck(w http.ResponseWriter, r *http.Request) {
 		msg = "sing-box check 通过，配置合法。"
 	}
 	base["output"] = msg
-	ok(w, base)
+	return base, nil
 }
 
 func nowUnix() int64 { return time.Now().Unix() }
@@ -2102,6 +2118,10 @@ func (a *API) handleAdminPortCheck(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, "该服务器未配置主机地址")
 			return
 		}
+	}
+	if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(host) {
+		fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
+		return
 	}
 	// net.JoinHostPort brackets IPv6 literals correctly ("[::1]:443"); a plain
 	// "%s:%d" would produce an unparseable address for an IPv6 host.

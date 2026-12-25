@@ -106,7 +106,7 @@ export function AdminSettings() {
   const toast = useToast()
   const { fetchConfig } = useConfig()
   const [section, setSection] = useState<SectionKey>(
-    location.pathname.includes('api-tokens') ? 'tokens' : 'site',
+    location.pathname.includes('api-tokens') ? 'tokens' : new URLSearchParams(location.search).get('section') === 'intervals' ? 'intervals' : 'site',
   )
   const [search, setSearch] = useState('')
   const [hostCandidates, setHostCandidates] = useState<{ value: string; label?: string; note?: string; recommended?: boolean }[]>([])
@@ -114,6 +114,7 @@ export function AdminSettings() {
   const [settings, setSettings] = useState<Record<string, any>>({})
   const [original, setOriginal] = useState<Record<string, any>>({})
   const [settingsLoadError, setSettingsLoadError] = useState(false)
+  const [confirmLocal, setConfirmLocal] = useState(false)
   const [accessFailures, setAccessFailures] = useState<string[]>([])
   const [oauth, setOauth] = useState<Record<string, any>>({})
   const [defaultTpls, setDefaultTpls] = useState<{ clash?: string; singbox?: string; telegram?: TelegramTemplate[] }>({})
@@ -196,6 +197,7 @@ export function AdminSettings() {
   }, [])
 
   const lockedKeys = new Set(String(original._env_keys || '').split(',').filter(Boolean))
+  const localEnabled = settings.singbox_local_enabled === 'true'
   const changed = Object.entries(settings).filter(([key, value]) => !key.startsWith('_') && !lockedKeys.has(key) && value !== original[key] && value != null)
   const setField = (key: string, val: any) => {
     if (!lockedKeys.has(key)) setSettings((prev) => ({ ...prev, [key]: val }))
@@ -836,6 +838,11 @@ export function AdminSettings() {
                   </Button>
                 </div>
                 <div className="sys87-fields">
+                  <div className="sys87-field sys87-switch">
+                    <Label htmlFor="st-local-singbox">托管本机 sing-box</Label>
+                    <Switch id="st-local-singbox" checked={localEnabled} disabled={saving || settingsLoadError}
+                      onCheckedChange={v => setField('singbox_local_enabled', String(v))} />
+                  </div>
                   {numberField('monitor_probe_interval_seconds', '探针采集间隔（秒）', '60', 30, 3600)}
                   {numberField('singbox_stats_interval_minutes', '流量统计间隔（分钟）', '10', 1, 60)}
                   {numberField('singbox_reconcile_interval_minutes', '完整健康检查间隔（分钟）', '60', 10, 1440)}
@@ -1233,7 +1240,8 @@ export function AdminSettings() {
                 <span role="status">{changed.length ? changed.length + ' 项修改未保存' : '无未保存修改'}</span>
                 <div className="flex items-center gap-2">
                   <Button variant="outline" size="sm" disabled={saving || !changed.length} onClick={() => setSettings(original)}>放弃修改</Button>
-                  <Button size="sm" disabled={saving || loading || settingsLoadError || !changed.length} onClick={saveSettings}>
+                  <Button size="sm" disabled={saving || loading || settingsLoadError || !changed.length}
+                    onClick={() => changed.some(([key]) => key === 'singbox_local_enabled') ? setConfirmLocal(true) : void saveSettings()}>
                     <Save className="h-3.5 w-3.5" /> {saving ? '保存中…' : '保存设置'}
                   </Button>
                 </div>
@@ -1244,6 +1252,10 @@ export function AdminSettings() {
       </div>
 
 
+      <ConfirmDialog open={confirmLocal} onOpenChange={setConfirmLocal}
+        title={localEnabled ? '托管本机 sing-box？' : '停止托管本机 sing-box？'}
+        description={localEnabled ? '保存后立即检测并下发本机配置，可能重启服务并中断连接。' : '本机将停止同步配置和统计流量。现有服务继续运行，已下发的凭据仍可能有效。'}
+        confirmText="确认保存" onConfirm={() => { setConfirmLocal(false); return saveSettings() }} />
       <ConfirmDialog open={clearAuditOpen} onOpenChange={(open) => { if (!open && !auditClearing) setClearAuditOpen(false) }} title="清空全部 MCP 审计日志？" description="清空后历史 MCP 调用记录将无法恢复。" confirmText="确认清空" destructive loading={auditClearing} onConfirm={async () => {
         if (auditClearing) return
         setAuditClearing(true)

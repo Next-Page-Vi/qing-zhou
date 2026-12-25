@@ -194,3 +194,20 @@ it('persists unfiltered TLS group ordering without moving other scopes',async()=
   expect(api.apiPost).toHaveBeenCalledExactlyOnceWith('/api/admin/sb/tls/reorder',{server_id:7,previous_ids:[8,10],ids:[10,8]})
   expect(api.toast.success).toHaveBeenCalledWith('TLS 排序已保存')
 })
+
+it('未托管时保留本机配置预览，允许远程下发并区分结构检查', async () => {
+  api.apiGet.mockResolvedValueOnce({ nodes: [{ server_id: 0, enabled: false }] })
+  await setup([
+    { id: 2, type: 'mixed', tag: 'local', server_id: 0, enabled: true },
+    { id: 3, type: 'mixed', tag: 'remote', server_id: 7, enabled: true },
+  ])
+  expect(within(screen.getByRole('region', { name: '面板本机' })).getByText('未托管')).toBeVisible()
+  await act(async () => { fireEvent.mouseDown(screen.getByRole('tab', { name: '出口链路拓扑' }), { button: 0 }) })
+  expect(screen.getByRole('button', { name: '重新下发 面板本机' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: '重新下发 甲服务器' })).toBeEnabled()
+  api.apiGetRaw.mockResolvedValue({ inbounds: [] })
+  await act(async () => { fireEvent.mouseDown(screen.getByRole('tab', { name: '配置预览' }), { button: 0 }) })
+  api.apiGet.mockResolvedValue({ ok: true, stage: 'local-disabled' })
+  fireEvent.click(screen.getByRole('button', { name: '校验所选服务器' }))
+  expect(await screen.findByText('只完成结构检查，未执行 sing-box 校验。')).toBeVisible()
+})

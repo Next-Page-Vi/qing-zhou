@@ -77,6 +77,9 @@ func TestRelayUserControllerThreeHopRolloutNoRestartStorm(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.SetSecretKey([]byte("synthetic-controller-rollout-key"))
+	if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	// Three machines carry the route; a fourth unrelated node plus the panel
 	// detect accidentally broad invalidation when one customer's access changes.
 	ids := make([]int64, 4)

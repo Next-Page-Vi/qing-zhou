@@ -40,7 +40,7 @@ func (a *API) handleRelayMeteringPreflight(w http.ResponseWriter, r *http.Reques
 		"min_supported": sbver.MinSupported, "vision_fixed_version": sbver.VisionFramingFixVersion,
 		"transport_fixed_version": sbver.TransportReadBufferFixVersion,
 		"trojan_fixed_version":    sbver.TrojanHandshakeFixVersion,
-		"scope_note":              "保存后会检查并重新下发本机及已启用的服务器；配置未改变且服务正常的节点不会因此重启。预检只读取已有记录，不能代替节点实际下发和运行确认。",
+		"scope_note":              "保存后会检查并重新下发已启用的托管节点。配置未改变且服务正常的节点不会因此重启。预检只读取已有记录，不能代替节点实际下发和运行确认。",
 	})
 }
 
@@ -114,9 +114,12 @@ func (a *API) relayMeteringPreflightNodes(links, perUser bool) ([]relayMeteringP
 			requirementsError = previewErr.Error()
 		}
 	}
-	names := map[int64]string{store.LocalNodeID: store.LocalNodeName}
+	names := map[int64]string{}
+	if a.st.LocalSingboxEnabled() {
+		names[store.LocalNodeID] = store.LocalNodeName
+	}
 	for _, sv := range servers {
-		if sv.Enabled {
+		if a.managesServerSingbox(sv) {
 			names[sv.ID] = sv.Name
 		}
 	}

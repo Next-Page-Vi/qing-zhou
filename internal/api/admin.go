@@ -234,7 +234,7 @@ func (a *API) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	runtimeChanged, err := a.validateRuntimeIntervals(in)
+	runtimeChanged, err := a.validateRuntimeSettings(in)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -247,6 +247,7 @@ func (a *API) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "配置已被其他页面或管理员更新，请刷新页面后重试")
 		return
 	}
+	startLocal := in[store.SettingLocalSingboxEnabled] == "true" && !a.st.LocalSingboxEnabled()
 	// Bot username is derived from getMe. If a real token submission changes,
 	// ignore the form's stale username regardless of map iteration order and
 	// clear the cache after all writes.
@@ -255,6 +256,7 @@ func (a *API) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		current, _ := a.st.GetSetting("telegram_bot_token")
 		tokenChanged = strings.TrimSpace(submitted) != strings.TrimSpace(current)
 	}
+	needRebuild := false
 	wroteAny := false
 	trustedProxiesChanged := false
 	for k, v := range in {
@@ -292,16 +294,8 @@ func (a *API) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		if k == SettingTrustedProxies {
 			trustedProxiesChanged = true
 		}
-		// This one is baked into every node's generated route table, so saving it
-		// has to reach the nodes — otherwise the switch reads as broken until the
-		// next unrelated edit happens to trigger a rebuild.
-		//
-		// Through sbRebuildLog, not a.sbctl directly: the controller is documented
-		// as optional ("Safe to leave unset" on SetSbController) and is nil between
-		// api.New and SetSbController, so reaching for it raw is a nil dereference
-		// waiting for the one caller that never wires it.
 		if k == store.SettingBlockPrivateEgress {
-			a.sbRebuildLog()
+			needRebuild = true
 		}
 	}
 	if tokenChanged {
@@ -317,8 +311,15 @@ func (a *API) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		_ = a.st.SetSetting("settings_version", strconv.FormatInt(nextVer+1, 10))
 	}
 	a.settingsMu.Unlock()
+	// Apply only after the whole submission, including local opt-out, is saved.
+	if needRebuild {
+		a.sbRebuildLog()
+	}
 	if trustedProxiesChanged {
 		a.refreshTrustedProxies()
+	}
+	if startLocal && a.sbctl != nil {
+		a.sbctl.StartLocalManagement()
 	}
 	if runtimeChanged {
 		a.notifyRuntimeIntervalsChanged()
@@ -435,10 +436,13 @@ var runtimeIntervalSpecs = map[string]runtimeIntervalSpec{
 	},
 }
 
-// validateRuntimeIntervals rejects the entire request before the settings loop
+// validateRuntimeSettings rejects the entire request before the settings loop
 // writes anything. It also canonicalises numbers so values such as whitespace
 // cannot produce a UI/runtime disagreement after a successful save.
-func (a *API) validateRuntimeIntervals(in map[string]string) (bool, error) {
+func (a *API) validateRuntimeSettings(in map[string]string) (bool, error) {
+	if raw, submitted := in[store.SettingLocalSingboxEnabled]; submitted && raw != "true" && raw != "false" {
+		return false, fmt.Errorf("本机 sing-box 托管设置只能启用或停用")
+	}
 	touched := false
 	changed := false
 	values := map[string]int64{}

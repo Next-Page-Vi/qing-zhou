@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"qingzhou/internal/sbproc"
+	"qingzhou/internal/store"
 )
 
 // AllTarget is the SyncStatus key for a full (every-server) rebuild. Real server
@@ -59,11 +60,37 @@ func (c *Controller) syncEpochLocked() string {
 	return c.syncEpoch
 }
 
+// Even a positive server ID can point back to the panel machine. Reject
+// these targets before creating a pending status or expanding a relay rebuild.
+func (c *Controller) checkRebuildTarget(serverID int64) error {
+	if c.st.LocalSingboxEnabled() {
+		return nil
+	}
+	if serverID == store.LocalNodeID {
+		return ErrLocalSingboxDisabled
+	}
+	sv, err := c.st.GetServer(serverID)
+	if err != nil {
+		return err
+	}
+	if sv != nil && IsLocalAddress(sv.Host) {
+		return ErrLocalSingboxDisabled
+	}
+	return nil
+}
+
 // ScheduleRebuildServer queues a rebuild of one server (0 = local panel) and
 // returns immediately.
-func (c *Controller) ScheduleRebuildServer(serverID int64) { c.schedule(serverID) }
+func (c *Controller) ScheduleRebuildServer(serverID int64) error {
+	if err := c.checkRebuildTarget(serverID); err != nil {
+		return err
+	}
+	c.schedule(serverID)
+	return nil
+}
 
 var (
+	ErrLocalSingboxDisabled   = errors.New("本机 sing-box 未托管，请在系统管理的「采集与同步」中开启")
 	ErrSingleServerRetryScope = errors.New("中转链路联动开启，不能单台重试。请到链路拓扑核对影响范围后重新同步。")
 	ErrServerRetryInProgress  = errors.New("该机器已在下发队列中，请等待本次完成。")
 )
@@ -74,6 +101,9 @@ var (
 func (c *Controller) ScheduleSingleServerRetry(serverID int64) (SyncTicket, error) {
 	if metering, ok := c.st.(relayMeteringStore); ok && metering.RelayMeteringEnabled() {
 		return SyncTicket{}, ErrSingleServerRetryScope
+	}
+	if err := c.checkRebuildTarget(serverID); err != nil {
+		return SyncTicket{}, err
 	}
 	c.schedMu.Lock()
 	defer c.schedMu.Unlock()
@@ -256,6 +286,9 @@ func (c *Controller) SyncStatuses() map[int64]SyncStatus {
 	defer c.schedMu.Unlock()
 	out := make(map[int64]SyncStatus, len(c.syncStatus))
 	for k, v := range c.syncStatus {
+		if k == store.LocalNodeID && !c.st.LocalSingboxEnabled() {
+			continue
+		}
 		out[k] = v
 	}
 	return out

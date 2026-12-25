@@ -14,6 +14,9 @@ import (
 
 func TestRelayMeteringPreflightIsReadOnlyAndNamesAffectedNodes(t *testing.T) {
 	a, st := newUserEditAPI(t)
+	if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	a.sbctl = new(sbctl.Controller)
 	id, err := st.CreateServer(store.Server{Name: "预检落地", Host: "192.0.2.3", Enabled: true})
 	if err != nil {
@@ -107,7 +110,10 @@ func TestRelayMeteringCapabilityFailuresStaySpecificAndUnknownIsNotUnsupported(t
 }
 
 func TestGetRelayMeteringProvidesControllerEpochAndReadOnlyNodeNames(t *testing.T) {
-	a, _ := newUserEditAPI(t)
+	a, st := newUserEditAPI(t)
+	if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	a.sbctl = new(sbctl.Controller)
 	w := httptest.NewRecorder()
 	a.handleGetRelayMetering(w, httptest.NewRequest(http.MethodGet, "/api/admin/relay-metering", nil))
@@ -120,6 +126,9 @@ func TestRelayMeteringPreflightRequiresTransportMarkerBeforeOptIn(t *testing.T) 
 	for _, transport := range []string{"ws", "httpupgrade"} {
 		t.Run(transport, func(t *testing.T) {
 			a, st := newUserEditAPI(t)
+			if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+				t.Fatal(err)
+			}
 			landingServer, err := st.CreateServer(store.Server{Name: "transport landing", Host: "192.0.2.9", Enabled: true})
 			if err != nil {
 				t.Fatal(err)

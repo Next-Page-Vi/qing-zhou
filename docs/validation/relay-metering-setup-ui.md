@@ -13,7 +13,7 @@
 ## 状态契约
 
 - `GET /api/admin/relay-metering/preflight` 接受 `enabled`、`cumulative_enabled`、`per_user_enabled` 布尔查询参数。验证复用真实保存规则，事务回滚；返回 `valid`、`errors`、`nodes` 和说明
-- 节点预检列表包含面板本机和全部启用服务器，因为保存采用全量下发；配置实际变化或服务需要恢复的节点才需要重启
+- 节点预检列表包含已启用的远程服务器，仅在开启本机托管时包含面板本机。保存采用全量下发，配置实际变化或服务需要恢复的节点才需要重启
 - `PUT /api/admin/relay-metering` 及凭据变更响应附带 `sync_ticket: {epoch, revision}`
 - 状态响应附带 `sync_epoch`，每条同步记录附带单调 `revision`。整体记录另含 `request_revision`（该轮覆盖的最新排队请求）及 `started_revision`
 - 新请求到达正在执行的旧轮次时，旧轮次完成仍保留自己的请求水位，不能将旧成功误报为新请求完成

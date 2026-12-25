@@ -40,3 +40,15 @@ it('shows no inline machine checklist and confirms all eligible machines for the
   fireEvent.click(result)
   expect(pane.getByText(/演示乙：状态未确认/)).toBeVisible()
 })
+
+it('本机未托管时保留系统监控，禁用本机内核操作', async () => {
+  api.apiList.mockResolvedValue([])
+  api.apiGet.mockImplementation(async (path: string) => path.endsWith('/singbox')
+    ? { nodes: [{ server_id: 0, name: '面板本机', enabled: false, upgradable: false }] }
+    : {})
+  render(<MemoryRouter initialEntries={['/admin/servers']}><AdminServers /></MemoryRouter>)
+  expect(await screen.findByRole('link', { name: '本机 sing-box 未托管' })).toHaveAttribute('href', '/admin/settings?section=intervals')
+  expect(screen.getByRole('button', { name: '本机监控' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: '托管升级内核' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: '重新检测内核' })).toBeDisabled()
+})

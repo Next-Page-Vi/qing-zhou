@@ -60,6 +60,9 @@ func runTLSCheck(t *testing.T, a *API, id int64) inboundTLSCheckResult {
 // inbounds are skipped rather than failed.
 func TestInboundTLSCheck(t *testing.T) {
 	a, st := newUserEditAPI(t)
+	if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	certPEM, keyPEM, _ := singbox.GenerateSelfSignedCert("ssl.mllt.vip", 3650)
 	port := serveTestTLS(t, certPEM, keyPEM)
 	sid, err := st.CreateServer(store.Server{Name: "n", Host: "127.0.0.1"})
@@ -99,6 +102,9 @@ func TestInboundTLSCheck(t *testing.T) {
 // enabled:false stays "no TLS".
 func TestInboundTLSCheckInlineTLS(t *testing.T) {
 	a, st := newUserEditAPI(t)
+	if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	certPEM, keyPEM, _ := singbox.GenerateSelfSignedCert("127.0.0.1", 3650)
 	port := serveTestTLS(t, certPEM, keyPEM)
 	sid, err := st.CreateServer(store.Server{Name: "n", Host: "127.0.0.1"})

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"qingzhou/internal/sbctl"
 	"qingzhou/internal/singbox"
 	"qingzhou/internal/store"
 	"qingzhou/internal/tlsprobe"
@@ -35,6 +36,10 @@ func (a *API) handleAdminInboundTLSCheck(w http.ResponseWriter, r *http.Request)
 		if host == "" {
 			host = a.nodeHost()
 		}
+	}
+	if !a.st.LocalSingboxEnabled() && (ib.ServerID == store.LocalNodeID || sbctl.IsLocalHost(host) || (hostV6 != "" && sbctl.IsLocalHost(hostV6))) {
+		fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
+		return
 	}
 	ok(w, a.inboundTLSCheck(r, ib, host, hostV6))
 }

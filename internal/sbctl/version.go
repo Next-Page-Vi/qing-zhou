@@ -28,6 +28,9 @@ type VersionReporter interface {
 // node an operator is most likely to have installed by hand — so without this
 // it would be the one machine the panel can say nothing about.
 func (c *Controller) refreshLocalVersion(force bool) {
+	if !c.st.LocalSingboxEnabled() {
+		return
+	}
 	rep, ok := c.mgr.(VersionReporter)
 	if !ok {
 		return
@@ -44,13 +47,17 @@ func (c *Controller) refreshLocalVersion(force bool) {
 	defer cancel()
 	out, err := rep.Version(ctx)
 	if err != nil {
-		// Not necessarily a fault: a panel that only manages remote nodes has no
-		// local sing-box at all. Recorded rather than logged so the UI can say so
-		// plainly instead of leaving a blank row.
 		_ = c.st.SetNodeSingboxError(store.LocalNodeID, err.Error())
 		return
 	}
 	_ = c.st.SetNodeSingbox(store.LocalNodeID, sbver.Parse(out))
+}
+
+// StartLocalManagement is called after an explicit opt-in. Do not wait for
+// the next timer or reuse the version cached before the opt-out.
+func (c *Controller) StartLocalManagement() {
+	go c.refreshLocalVersion(true)
+	_ = c.ScheduleRebuildServer(store.LocalNodeID)
 }
 
 // RefreshVersions re-probes every node's sing-box now, ignoring the caches that
@@ -63,7 +70,7 @@ func (c *Controller) RefreshVersions() {
 		return
 	}
 	for _, sv := range servers {
-		if !sv.Enabled {
+		if !sv.Enabled || (!c.st.LocalSingboxEnabled() && IsLocalHost(sv.Host)) {
 			continue
 		}
 		// A forced refresh must drop both caches. The binary may have just been

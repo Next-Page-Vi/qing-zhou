@@ -102,6 +102,12 @@ func (c *Controller) prepareVisionCapabilities() error {
 				continue
 			}
 		}
+		// Keep dependent routes on their previous config when a required core
+		// is unmanaged. Do not probe it or overwrite its last observation.
+		if !c.st.LocalSingboxEnabled() && (sv == nil || IsLocalHost(sv.Host)) {
+			failures[id] = ErrLocalSingboxDisabled
+			continue
+		}
 		nodes[id] = sv
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		err = c.verifyVisionCapability(ctx, id, sv, true)
@@ -113,6 +119,9 @@ func (c *Controller) prepareVisionCapabilities() error {
 	c.visionRequired = nodes
 	c.visionBlocked = map[int64]error{}
 	for id, needs := range dependencies {
+		if errors.Is(failures[id], ErrLocalSingboxDisabled) {
+			continue
+		}
 		var errs []error
 		for _, requiredID := range needs {
 			if err := failures[requiredID]; err != nil {
@@ -133,7 +142,7 @@ func (c *Controller) prepareVisionCapabilities() error {
 // would overwrite the very bytes the gate promised to preserve. Mirror the
 // same lexical path ownership rule as panelPathConflict, in both directions.
 func (c *Controller) holdVisionConfigAliases() error {
-	if len(c.visionBlocked) == 0 {
+	if len(c.visionBlocked) == 0 || !c.st.LocalSingboxEnabled() {
 		return nil
 	}
 	servers, err := c.st.ListServers()
@@ -146,7 +155,7 @@ func (c *Controller) holdVisionConfigAliases() error {
 		paths[filepath.Clean(panelPath)] = err
 	}
 	for _, sv := range servers {
-		if sv.Enabled && c.visionBlocked[sv.ID] != nil && isLocalHost(sv.Host) {
+		if sv.Enabled && c.visionBlocked[sv.ID] != nil && IsLocalHost(sv.Host) {
 			paths[filepath.Clean(serverConfigPath(sv))] = c.visionBlocked[sv.ID]
 		}
 	}
@@ -162,7 +171,7 @@ func (c *Controller) holdVisionConfigAliases() error {
 	}
 	hold(store.LocalNodeID, panelPath)
 	for _, sv := range servers {
-		if sv.Enabled && isLocalHost(sv.Host) {
+		if sv.Enabled && IsLocalHost(sv.Host) {
 			hold(sv.ID, serverConfigPath(sv))
 		}
 	}

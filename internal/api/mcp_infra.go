@@ -251,6 +251,9 @@ func (a *API) registerMCPInfraTools(srv *mcp.Server) {
 		if !serverHasCredentials(sv) {
 			return nil, errors.New("该服务器未配置 SSH 密钥或密码")
 		}
+		if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(sv.Host) {
+			return nil, sbctl.ErrLocalSingboxDisabled
+		}
 		rm := a.newRemoteManager(10 * time.Second)
 		cfg := sbctl.SSHConfigFor(sv)
 		tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -284,6 +287,9 @@ func (a *API) registerMCPInfraTools(srv *mcp.Server) {
 	}, "mcp:servers", func(_ context.Context, _ mcpAuthInfo, in mcpServerIDIn) (any, error) {
 		id := in.ServerID
 		if id == store.LocalNodeID {
+			if !a.st.LocalSingboxEnabled() {
+				return nil, sbctl.ErrLocalSingboxDisabled
+			}
 			if !runtimeIsLinux() {
 				return nil, errLinuxOnly
 			}
@@ -327,7 +333,9 @@ func (a *API) registerMCPInfraTools(srv *mcp.Server) {
 		if *in.ServerID < 0 {
 			return nil, errors.New("无效的 server_id")
 		}
-		a.sbctl.ScheduleRebuildServer(*in.ServerID)
+		if err := a.sbctl.ScheduleRebuildServer(*in.ServerID); err != nil {
+			return nil, err
+		}
 		return J{"queued_server_id": *in.ServerID}, nil
 	})
 
@@ -525,6 +533,9 @@ func (a *API) mcpQuickSetupNode(ctx context.Context, auth mcpAuthInfo, in mcpQui
 		return nil, fmt.Errorf("不支持的协议类型: %s", proto)
 	}
 	machineLabel := store.LocalNodeName
+	if in.ServerID == store.LocalNodeID && !a.st.LocalSingboxEnabled() {
+		return nil, sbctl.ErrLocalSingboxDisabled
+	}
 	if in.ServerID > 0 {
 		sv, err := a.st.GetServer(in.ServerID)
 		if err != nil || sv == nil {
@@ -532,6 +543,9 @@ func (a *API) mcpQuickSetupNode(ctx context.Context, auth mcpAuthInfo, in mcpQui
 		}
 		if !sv.Enabled {
 			return nil, fmt.Errorf("服务器「%s」已禁用，请先启用", sv.Name)
+		}
+		if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(sv.Host) {
+			return nil, sbctl.ErrLocalSingboxDisabled
 		}
 		machineLabel = sv.Name
 	}
@@ -844,11 +858,12 @@ func (a *API) mcpUpdateSettings(in map[string]string) (any, error) {
 	if err := a.validateHelpDocsSettings(in); err != nil {
 		return nil, err
 	}
-	runtimeChanged, err := a.validateRuntimeIntervals(in)
+	runtimeChanged, err := a.validateRuntimeSettings(in)
 	if err != nil {
 		return nil, err
 	}
 
+	startLocal := in[store.SettingLocalSingboxEnabled] == "true" && !a.st.LocalSingboxEnabled()
 	updated := []string{}
 	skipped := []string{}
 	tokenChanged := false
@@ -891,6 +906,9 @@ func (a *API) mcpUpdateSettings(in map[string]string) (any, error) {
 	}
 	if tokenChanged {
 		_ = a.st.SetSetting("telegram_bot_username", "")
+	}
+	if startLocal && a.sbctl != nil {
+		a.sbctl.StartLocalManagement()
 	}
 	if runtimeChanged {
 		a.notifyRuntimeIntervalsChanged()

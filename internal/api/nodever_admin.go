@@ -92,17 +92,9 @@ func (a *API) handleAdminNodeVersions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jobs := a.upgradeSnapshot()
-	local := viewFor(store.LocalNodeID, "面板本机", "", true, true, observed, jobs)
-	local.Upgradable = local.Upgradable && a.defaultManagedLocalTarget()
-	rows := []nodeVersionView{local}
-	_, releaseErr := managedUpgradeRelease()
-	rows[0].Upgradable = rows[0].Upgradable && releaseErr == nil && a.defaultManagedLocalTarget()
-
+	rows := []nodeVersionView{a.localVersionView(observed, jobs)}
 	for _, sv := range servers {
-		v := viewFor(sv.ID, sv.Name, sv.Host, false, sv.Enabled, observed, jobs)
-		// Without credentials there is no way in, so the button must not pretend.
-		v.Upgradable = releaseErr == nil && serverHasCredentials(sv) && sshctl.DefaultManagedSingBoxTarget(sv.SingBoxBin, sv.ConfigPath, sv.SystemdUnit)
-		rows = append(rows, v)
+		rows = append(rows, a.serverVersionView(sv, observed, jobs))
 	}
 	ok(w, J{
 		"nodes": rows,
@@ -114,6 +106,33 @@ func (a *API) handleAdminNodeVersions(w http.ResponseWriter, r *http.Request) {
 		"current_release_version": sbver.CurrentReleaseVersion,
 		"realm_min_version":       sbver.HysteriaRealmMinVersion,
 	})
+}
+
+// Status pages use the configured address only. They must not resolve DNS
+// or connect to machines just to display cached observations.
+func (a *API) managesServerSingbox(sv *store.Server) bool {
+	return sv.Enabled && (a.st.LocalSingboxEnabled() || !sbctl.IsLocalAddress(sv.Host))
+}
+
+func (a *API) serverVersionView(sv *store.Server, observed map[int64]*store.NodeSingbox, jobs map[int64]nodeUpgradeJob) nodeVersionView {
+	if sv.Enabled && !a.managesServerSingbox(sv) {
+		return nodeVersionView{ServerID: sv.ID, Name: sv.Name, Host: sv.Host}
+	}
+	v := viewFor(sv.ID, sv.Name, sv.Host, false, sv.Enabled, observed, jobs)
+	_, releaseErr := managedUpgradeRelease()
+	v.Upgradable = sv.Enabled && releaseErr == nil && serverHasCredentials(sv) && sshctl.DefaultManagedSingBoxTarget(sv.SingBoxBin, sv.ConfigPath, sv.SystemdUnit)
+	return v
+}
+
+func (a *API) localVersionView(observed map[int64]*store.NodeSingbox, jobs map[int64]nodeUpgradeJob) nodeVersionView {
+	if !a.st.LocalSingboxEnabled() {
+		// Keep historical observations in the database, out of current health.
+		return nodeVersionView{ServerID: store.LocalNodeID, Name: store.LocalNodeName, Local: true}
+	}
+	v := viewFor(store.LocalNodeID, store.LocalNodeName, "", true, true, observed, jobs)
+	_, releaseErr := managedUpgradeRelease()
+	v.Upgradable = v.Upgradable && releaseErr == nil && a.defaultManagedLocalTarget()
+	return v
 }
 
 func viewFor(id int64, name, host string, local, enabled bool, observed map[int64]*store.NodeSingbox, jobs map[int64]nodeUpgradeJob) nodeVersionView {
@@ -223,6 +242,10 @@ func (a *API) handleAdminNodeSingboxUpgrade(w http.ResponseWriter, r *http.Reque
 	// a misconfigured server still answers with a real error instead of a job
 	// that fails a minute later somewhere the operator has to go looking.
 	if id == store.LocalNodeID {
+		if !a.st.LocalSingboxEnabled() {
+			fail(w, http.StatusConflict, sbctl.ErrLocalSingboxDisabled.Error())
+			return
+		}
 		if !runtimeIsLinux() {
 			fail(w, http.StatusBadRequest, errLinuxOnly.Error())
 			return
@@ -281,6 +304,9 @@ func (a *API) checkRemoteUpgradable(id int64) error {
 	}
 	if !sv.Enabled {
 		return errDisabledNode
+	}
+	if !a.st.LocalSingboxEnabled() && sbctl.IsLocalHost(sv.Host) {
+		return sbctl.ErrLocalSingboxDisabled
 	}
 	if !serverHasCredentials(sv) {
 		return errNoCreds

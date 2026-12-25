@@ -54,6 +54,9 @@ func TestNodeSingboxUpgradeReturnsBeforeInstallFinishes(t *testing.T) {
 	version.Version = "v0.5.10"
 	t.Cleanup(func() { version.Version = savedVersion })
 	a, st := newNodeUpgradeAPI(t)
+	if err := st.SetSettingBool(store.SettingLocalSingboxEnabled, true); err != nil {
+		t.Fatal(err)
+	}
 	// Hold a real local TCP connection before the SSH banner. Reserved Internet
 	// addresses may reject immediately (sandbox / CI routing), so they cannot
 	// deterministically establish that a job is still in flight.

@@ -142,7 +142,7 @@ interface AlertItem {
   hits?: number
 }
 
-type NodeVersion = { server_id: number; name: string; version?: string; checked_at?: number; error?: string; upgrading?: boolean; upgraded_at?: number; upgrade_error?: string; too_old?: boolean; upgradable?: boolean; has_vision_framing_fix?: boolean; has_transport_read_buffer_fix?: boolean; has_trojan_handshake_fix?: boolean }
+type NodeVersion = { server_id: number; enabled: boolean; name: string; version?: string; checked_at?: number; error?: string; upgrading?: boolean; upgraded_at?: number; upgrade_error?: string; too_old?: boolean; upgradable?: boolean; has_vision_framing_fix?: boolean; has_transport_read_buffer_fix?: boolean; has_trojan_handshake_fix?: boolean }
 type TCPResult = { state: 'reachable' | 'unreachable' | 'unavailable'; port?: number; ms?: number; checked_at: number; reason?: string }
 const tcpReasons: Record<string, string> = {
   server_disabled: '已停用 · 未检测',
@@ -693,7 +693,7 @@ export function AdminServers() {
           </details>
           <header className="sv88-toolbar mt-3"><div><h2>服务器列表</h2>{versions?.min_supported && <Badge variant="outline">内核要求 ≥ {versions.min_supported}</Badge>}</div><div className="flex flex-wrap items-center gap-2">
             {tcpBatch ? <Button size="sm" variant="outline" onClick={() => tcpController.current?.abort()}>停止 TCP 检测</Button> : <Button size="sm" variant="outline" disabled={!tcpTargets.length || tcpPending != null} onClick={() => setTCPConfirm(true)}>全部 TCP 检测</Button>}
-            <Button size="sm" variant="outline" onClick={() => void refreshVersions()}>重新检测内核</Button>
+            <Button size="sm" variant="outline" disabled={localVersion?.enabled === false && !servers.some(s => s.enabled !== false && versionFor(s.id)?.enabled !== false)} onClick={() => void refreshVersions()}>重新检测内核</Button>
           </div></header>
           <details className="sv88-disclosure">
             <DisclosureSummary><strong>状态检测说明</strong></DisclosureSummary>
@@ -848,7 +848,18 @@ export function AdminServers() {
               })}
             </div>
           )}
-          {localVersion && <article className="sv88-local mt-3"><div><h3>{localVersion.name}<Badge variant="outline">本机</Badge></h3><small>{localVersion.version || '暂无版本记录'}{localVersion.checked_at ? ' · 检查于 ' + fmtDateTime(localVersion.checked_at) : ''}</small></div><div className="flex items-center gap-2"><Button size="sm" variant="outline" onClick={() => navigate('/admin/monitor/0')}>本机监控</Button><Button size="sm" variant="outline" disabled={updateBusy || localVersion.upgradable === false || localVersion.upgrading} onClick={() => setConfirmOp({ s: { id: 0, name: localVersion.name, host: '' }, kind: 'upgrade' })}>托管升级内核</Button></div></article>}
+          {localVersion && <article className="sv88-local mt-3">
+            <div>
+              <h3>{localVersion.name}<Badge variant="outline">本机</Badge></h3>
+              {localVersion.enabled
+                ? <small>{localVersion.version || '暂无版本记录'}{localVersion.checked_at ? ' · 检查于 ' + fmtDateTime(localVersion.checked_at) : ''}</small>
+                : <Link className="text-xs underline" to="/admin/settings?section=intervals">本机 sing-box 未托管</Link>}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" onClick={() => navigate('/admin/monitor/0')}>本机监控</Button>
+              <Button size="sm" variant="outline" disabled={!localVersion.enabled || updateBusy || !localVersion.upgradable || localVersion.upgrading} onClick={() => setConfirmOp({ s: { id: 0, name: localVersion.name, host: '' }, kind: 'upgrade' })}>托管升级内核</Button>
+            </div>
+          </article>}
         </TabsContent>
 
         <TabsContent value="monitor" className="space-y-4">

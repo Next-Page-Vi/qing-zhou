@@ -25,6 +25,17 @@ type SeedInfo struct {
 func (s *Store) Seed(cfg *config.Config) (SeedInfo, error) {
 	info := SeedInfo{AdminUsername: cfg.AdminUsername}
 
+	// Preserve existing co-located deployments once. Later inbound edits never
+	// change the operator's choice, including an explicit opt-out.
+	if _, err := s.db.Exec(`INSERT INTO settings(key,value)
+		SELECT ?, CASE WHEN EXISTS(SELECT 1 FROM sb_inbounds WHERE server_id=? AND enabled=1)
+			THEN 'true' ELSE 'false' END
+		WHERE NOT EXISTS(SELECT 1 FROM settings WHERE key=?)`,
+		SettingLocalSingboxEnabled, LocalNodeID, SettingLocalSingboxEnabled); err != nil {
+		return info, err
+	}
+	s.invalidateSettingsCache()
+
 	defaults := map[string]string{
 		"registration_open":     "false",
 		"email_verify_required": "true",

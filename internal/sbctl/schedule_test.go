@@ -14,6 +14,8 @@ import (
 // Rebuild's only observable effect is one Applier.Apply (the local instance).
 type schedFakeStore struct{}
 
+func (schedFakeStore) LocalSingboxEnabled() bool { return true }
+
 func (schedFakeStore) BuildUsersByTag(int64) (map[string][]singbox.User, error) {
 	return map[string][]singbox.User{}, nil
 }

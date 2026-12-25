@@ -43,7 +43,7 @@ func (c *Controller) stabilizeCertPaths(serverID int64, sv *store.Server, cfg []
 }
 
 func (c *Controller) unreadableCertTags(sv *store.Server, refs []singbox.PathCertInbound) ([]string, error) {
-	if sv == nil || isLocalHost(sv.Host) {
+	if sv == nil || IsLocalHost(sv.Host) {
 		var bad []string
 		for _, ref := range refs {
 			if ref.Tag == "" || !certPairUnreadable(ref.CertPath, ref.KeyPath) {

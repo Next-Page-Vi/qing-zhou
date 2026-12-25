@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"qingzhou/internal/intervalcfg"
-	"qingzhou/internal/sbproc"
 	"qingzhou/internal/sbver"
 	"qingzhou/internal/store"
 	"qingzhou/internal/subconv"
@@ -170,7 +168,7 @@ func (a *API) registerMCPReadTools(srv *mcp.Server) {
 			cp.ProbeToken = ""
 			safeServers = append(safeServers, J{
 				"server":      cp,
-				"singbox":     viewFor(sv.ID, sv.Name, sv.Host, false, sv.Enabled, observed, jobs),
+				"singbox":     a.serverVersionView(sv, observed, jobs),
 				"sync_status": syncStatuses[sv.ID],
 			})
 		}
@@ -179,7 +177,7 @@ func (a *API) registerMCPReadTools(srv *mcp.Server) {
 				"server_id":   store.LocalNodeID,
 				"name":        store.LocalNodeName,
 				"node_host":   a.nodeHost(),
-				"singbox":     viewFor(store.LocalNodeID, store.LocalNodeName, "", true, true, observed, jobs),
+				"singbox":     a.localVersionView(observed, jobs),
 				"sync_status": syncStatuses[store.LocalNodeID],
 			},
 			"servers":                 safeServers,
@@ -635,7 +633,7 @@ func (a *API) buildPanelDiagnostics() (J, error) {
 	// 2. Machine sing-box capabilities
 	activeMachines := map[int64]string{}
 	for _, sv := range servers {
-		if sv.Enabled {
+		if a.managesServerSingbox(sv) {
 			activeMachines[sv.ID] = sv.Name
 		}
 	}
@@ -649,7 +647,7 @@ func (a *API) buildPanelDiagnostics() (J, error) {
 			}
 		}
 	}
-	if hasLocalEnabledInbound || (len(activeMachines) == 0 && observed[store.LocalNodeID] != nil) {
+	if a.st.LocalSingboxEnabled() {
 		activeMachines[store.LocalNodeID] = store.LocalNodeName
 	}
 	machineIDs := make([]int64, 0, len(activeMachines))
@@ -827,7 +825,7 @@ func (a *API) buildTopologySnapshot() (J, error) {
 		"id":      store.LocalNodeID,
 		"name":    store.LocalNodeName,
 		"host":    a.nodeHost(),
-		"enabled": true,
+		"enabled": a.st.LocalSingboxEnabled(),
 		"local":   true,
 	}}
 	for _, sv := range servers {
@@ -836,7 +834,7 @@ func (a *API) buildTopologySnapshot() (J, error) {
 			"name":    sv.Name,
 			"host":    sv.ClientHost(),
 			"host_v6": sv.ClientHostV6(),
-			"enabled": sv.Enabled,
+			"enabled": a.managesServerSingbox(sv),
 			"local":   false,
 		})
 	}
@@ -863,60 +861,4 @@ func (a *API) buildTopologySnapshot() (J, error) {
 		"groups":   groups,
 		"packages": pkgLinks,
 	}, nil
-}
-
-func (a *API) runSingboxConfigCheck(ctx context.Context, serverID int64) (J, error) {
-	cfg, err := a.buildPreviewConfig(serverID)
-	if err != nil {
-		return J{"ok": false, "stage": "generate", "output": "生成配置失败：" + err.Error()}, nil
-	}
-	var doc struct {
-		Inbounds []struct {
-			Tag        string `json:"tag"`
-			ListenPort int    `json:"listen_port"`
-		} `json:"inbounds"`
-		Outbounds []json.RawMessage `json:"outbounds"`
-	}
-	if err := json.Unmarshal(cfg, &doc); err != nil {
-		return J{"ok": false, "stage": "json", "output": "生成的配置不是合法 JSON：" + err.Error()}, nil
-	}
-	var warnings []string
-	if len(doc.Inbounds) == 0 {
-		warnings = append(warnings, "该机器没有任何已启用入站，inbounds 为空。")
-	}
-	res := J{"server_id": serverID, "inbounds": len(doc.Inbounds), "outbounds": len(doc.Outbounds), "warnings": warnings}
-	bin := sbproc.FindSingBoxBin()
-	if bin == "" {
-		res["ok"] = len(warnings) == 0
-		res["stage"] = "no-binary"
-		res["output"] = "本机未找到 sing-box 可执行文件，仅完成 JSON 结构校验。"
-		return res, nil
-	}
-	tmp, err := os.CreateTemp("", "qz-mcp-check-*.json")
-	if err != nil {
-		return nil, err
-	}
-	path := tmp.Name()
-	defer os.Remove(path)
-	if _, err := tmp.Write(cfg); err != nil {
-		tmp.Close()
-		return nil, err
-	}
-	tmp.Close()
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	out, cerr := exec.CommandContext(cctx, bin, "check", "-c", path).CombinedOutput()
-	res["stage"] = "check"
-	if cerr != nil {
-		res["ok"] = false
-		res["output"] = strings.TrimSpace(string(out) + "\n" + cerr.Error())
-		return res, nil
-	}
-	res["ok"] = len(warnings) == 0
-	msg := strings.TrimSpace(string(out))
-	if msg == "" {
-		msg = "sing-box check 通过，配置合法。"
-	}
-	res["output"] = msg
-	return res, nil
 }

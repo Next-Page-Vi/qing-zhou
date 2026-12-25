@@ -37,6 +37,7 @@ import (
 
 // ConfigStore is the data layer the controller needs.
 type ConfigStore interface {
+	LocalSingboxEnabled() bool
 	BuildUsersByTag(now int64) (map[string][]singbox.User, error)
 	BuildSingboxConfig(base, v2rayListen string, usersByTag map[string][]singbox.User) ([]byte, error)
 	BuildSingboxConfigForServer(serverID int64, base, v2rayListen string, usersByTag map[string][]singbox.User) ([]byte, error)
@@ -339,17 +340,17 @@ func (c *Controller) SetRemoteManager(rm *sshctl.RemoteManager) {
 	c.remoteMgr = rm
 }
 
-// isLocalHost reports whether host refers to the local machine (loopback or
+// IsLocalHost reports whether host refers to the local machine (loopback or
 // an IP assigned to a local interface). This lets the controller apply config
 // directly instead of SSH-ing to itself when a server entry happens to point
 // at the panel's own host.
-func isLocalHost(host string) bool { return isLocalHostContext(context.Background(), host) }
+func IsLocalHost(host string) bool { return isLocalHostContext(context.Background(), host) }
 
 func isLocalHostContext(parent context.Context, host string) bool {
 	if parent.Err() != nil {
 		return false
 	}
-	if host == "" || host == "localhost" {
+	if host == "" || strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -366,9 +367,19 @@ func isLocalHostContext(parent context.Context, host string) bool {
 			return false
 		}
 		ip = net.ParseIP(addrs[0])
-		if ip == nil {
-			return false
-		}
+	}
+	return isLocalIP(ip)
+}
+
+// IsLocalAddress checks literal addresses without waiting for DNS during
+// status reads or queueing. Execution also resolves hostnames via IsLocalHost.
+func IsLocalAddress(host string) bool {
+	return host == "" || strings.EqualFold(host, "localhost") || isLocalIP(net.ParseIP(host))
+}
+
+func isLocalIP(ip net.IP) bool {
+	if ip == nil {
+		return false
 	}
 	if ip.IsLoopback() {
 		return true
@@ -445,7 +456,7 @@ func serverConfigPath(sv *store.Server) string {
 // panelPathConflict rejects a server row that would fight the panel over one
 // file.
 //
-// Rebuild always installs the panel's own config (server_id 0, every inbound)
+// With local management enabled Rebuild installs the panel's own config
 // at the applier's path. A row that resolves to this same machine and points at
 // that same file is a second writer with different content: each pass finds the
 // other's bytes, calls that a change, rewrites and restarts sing-box. Both
@@ -561,12 +572,8 @@ func (c *Controller) applyLocalRaw(sv *store.Server, cfg []byte, force bool) (bo
 // actually has the plugin: probing costs one SSH command, and the result is
 // cached, because guessing wrong in the permissive direction breaks config
 // deployment to that node permanently.
-func (c *Controller) statsListenFor(sv *store.Server) string {
-	return c.statsListenForContext(context.Background(), sv)
-}
-
-func (c *Controller) statsListenForContext(ctx context.Context, sv *store.Server) string {
-	if sv.ID == 0 || isLocalHostContext(ctx, sv.Host) {
+func (c *Controller) statsListenFor(ctx context.Context, sv *store.Server, local bool) string {
+	if local {
 		return c.v2rayListen
 	}
 	listen := sv.V2rayListen
@@ -652,8 +659,7 @@ func (c *Controller) invalidateRemoteCaches(serverID int64) {
 
 // Rebuild regenerates the sing-box config from the current entitlement and
 // applies it (validate + reload). Safe to call on every change; serialized.
-// When multi-server is configured, it iterates over all enabled remote servers
-// in addition to the local instance.
+// Remote servers are independent of whether the panel manages a local instance.
 func (c *Controller) Rebuild() error { return c.rebuildUntilStable(false, true) }
 
 // rebuildPeriodic is the timer-driven pass. Restarts it causes are reported to
@@ -684,7 +690,6 @@ func (c *Controller) rebuild(periodic, forceHealth bool) error {
 		return err
 	}
 
-	// Apply to local server (server_id=0, the legacy path).
 	var lastErr error
 	for _, err := range c.visionBlocked {
 		lastErr = errors.Join(lastErr, err)
@@ -716,54 +721,56 @@ func (c *Controller) rebuild(periodic, forceHealth bool) error {
 	// and shares this file is a second writer, and the two only coexist while
 	// they generate the same bytes.
 	var panelCfg []byte
-	if err := c.visionBlocked[store.LocalNodeID]; err != nil {
-		record(store.LocalNodeID, err)
-	} else if cfg, err := c.st.BuildSingboxConfig(c.baseConfig, c.v2rayListen, byTag); err != nil {
-		lastErr = fmt.Errorf("local build config: %w", err)
-		log.Printf("sbctl: local rebuild error: %v", err)
-		record(0, lastErr)
-	} else {
-		cfg, note, qerr := c.stabilizeCertPaths(store.LocalNodeID, nil, cfg, func() ([]byte, error) {
-			return c.st.BuildSingboxConfig(c.baseConfig, c.v2rayListen, byTag)
-		})
-		if qerr != nil {
-			lastErr = fmt.Errorf("local cert path: %w", qerr)
-			log.Printf("sbctl: local cert path: %v", qerr)
-			record(store.LocalNodeID, lastErr)
-			cfg = nil
-		} else {
-			setNote(store.LocalNodeID, note)
-		}
-		panelCfg = cfg
-		if cfg == nil {
-			// recorded above
-		} else if err := c.periodicCircuitError(periodic, store.LocalNodeID); err != nil {
-			lastErr = err
+	if c.st.LocalSingboxEnabled() {
+		if err := c.visionBlocked[store.LocalNodeID]; err != nil {
 			record(store.LocalNodeID, err)
-		} else if !c.desiredNeedsApply(store.LocalNodeID, cfg, forceHealth) {
-			// Cached desired bytes are not a fresh health result. Preserve the
-			// previous verified status, especially a failed full reconciliation.
-		} else if !c.periodicRejectedConfig(store.LocalNodeID, cfg, periodic) {
-			restarted, applyErr := c.applyPanel(cfg)
-			c.rememberRejectedConfig(store.LocalNodeID, cfg, applyErr)
-			opened := false
-			if restarted {
-				opened, _ = c.notifyRestart(periodic, store.LocalNodeID, store.LocalNodeName)
-			}
-			if applyErr != nil {
-				lastErr = fmt.Errorf("local apply: %w", applyErr)
-				if opened {
-					lastErr = errors.Join(lastErr, circuitOpenError(c.currentRestartPolicy()))
-				}
-				log.Printf("sbctl: local apply error: %v", lastErr)
+		} else if cfg, err := c.st.BuildSingboxConfig(c.baseConfig, c.v2rayListen, byTag); err != nil {
+			lastErr = fmt.Errorf("local build config: %w", err)
+			log.Printf("sbctl: local rebuild error: %v", err)
+			record(0, lastErr)
+		} else {
+			cfg, note, qerr := c.stabilizeCertPaths(store.LocalNodeID, nil, cfg, func() ([]byte, error) {
+				return c.st.BuildSingboxConfig(c.baseConfig, c.v2rayListen, byTag)
+			})
+			if qerr != nil {
+				lastErr = fmt.Errorf("local cert path: %w", qerr)
+				log.Printf("sbctl: local cert path: %v", qerr)
 				record(store.LocalNodeID, lastErr)
+				cfg = nil
 			} else {
-				c.rememberDesired(store.LocalNodeID, cfg)
-				if opened {
-					lastErr = circuitOpenError(c.currentRestartPolicy())
+				setNote(store.LocalNodeID, note)
+			}
+			panelCfg = cfg
+			if cfg == nil {
+				// recorded above
+			} else if err := c.periodicCircuitError(periodic, store.LocalNodeID); err != nil {
+				lastErr = err
+				record(store.LocalNodeID, err)
+			} else if !c.desiredNeedsApply(store.LocalNodeID, cfg, forceHealth) {
+				// Cached desired bytes are not a fresh health result. Preserve the
+				// previous verified status, especially a failed full reconciliation.
+			} else if !c.periodicRejectedConfig(store.LocalNodeID, cfg, periodic) {
+				restarted, applyErr := c.applyPanel(cfg)
+				c.rememberRejectedConfig(store.LocalNodeID, cfg, applyErr)
+				opened := false
+				if restarted {
+					opened, _ = c.notifyRestart(periodic, store.LocalNodeID, store.LocalNodeName)
+				}
+				if applyErr != nil {
+					lastErr = fmt.Errorf("local apply: %w", applyErr)
+					if opened {
+						lastErr = errors.Join(lastErr, circuitOpenError(c.currentRestartPolicy()))
+					}
+					log.Printf("sbctl: local apply error: %v", lastErr)
 					record(store.LocalNodeID, lastErr)
 				} else {
-					record(store.LocalNodeID, nil)
+					c.rememberDesired(store.LocalNodeID, cfg)
+					if opened {
+						lastErr = circuitOpenError(c.currentRestartPolicy())
+						record(store.LocalNodeID, lastErr)
+					} else {
+						record(store.LocalNodeID, nil)
+					}
 				}
 			}
 		}
@@ -788,11 +795,16 @@ func (c *Controller) rebuild(periodic, forceHealth bool) error {
 		if !sv.Enabled {
 			continue
 		}
+		local := IsLocalHost(sv.Host)
+		if local && !c.st.LocalSingboxEnabled() {
+			continue
+		}
 		if err := c.visionBlocked[sv.ID]; err != nil {
 			record(sv.ID, err)
 			continue
 		}
-		cfg, err := c.st.BuildSingboxConfigForServer(sv.ID, c.baseConfig, c.statsListenFor(sv), byTag)
+		listen := c.statsListenFor(context.Background(), sv, local)
+		cfg, err := c.st.BuildSingboxConfigForServer(sv.ID, c.baseConfig, listen, byTag)
 		if err != nil {
 			log.Printf("sbctl: server %d (%s) build config error: %v", sv.ID, sv.Name, err)
 			e := fmt.Errorf("生成配置失败: %w", err)
@@ -814,7 +826,7 @@ func (c *Controller) rebuild(periodic, forceHealth bool) error {
 			continue
 		}
 		cfg, note, qerr := c.stabilizeCertPaths(sv.ID, sv, cfg, func() ([]byte, error) {
-			return c.st.BuildSingboxConfigForServer(sv.ID, c.baseConfig, c.statsListenFor(sv), byTag)
+			return c.st.BuildSingboxConfigForServer(sv.ID, c.baseConfig, listen, byTag)
 		})
 		if qerr != nil {
 			log.Printf("sbctl: server %d (%s) cert path: %v", sv.ID, sv.Name, qerr)
@@ -828,7 +840,7 @@ func (c *Controller) rebuild(periodic, forceHealth bool) error {
 			continue
 		}
 		// Local server entry — apply directly without SSH.
-		if isLocalHost(sv.Host) {
+		if local {
 			if err := panelPathConflict(c.localConfigPath(), sv, cfg, panelCfg); err != nil {
 				log.Printf("sbctl: server %d (%s) %v", sv.ID, sv.Name, err)
 				setErr(fmt.Errorf("server %d apply: %w", sv.ID, err))
@@ -922,9 +934,15 @@ func (c *Controller) RebuildServer(serverID int64) error {
 }
 
 func (c *Controller) rebuildServer(serverID int64, allowFullRebuild bool) error {
+	if serverID == store.LocalNodeID && !c.st.LocalSingboxEnabled() {
+		return ErrLocalSingboxDisabled
+	}
 	if metering, ok := c.st.(relayMeteringStore); ok && metering.RelayMeteringEnabled() {
 		if !allowFullRebuild {
 			return ErrSingleServerRetryScope
+		}
+		if err := c.checkRebuildTarget(serverID); err != nil {
+			return err
 		}
 		c.invalidateRemoteCaches(serverID)
 		return c.Rebuild()
@@ -974,13 +992,18 @@ func (c *Controller) rebuildServer(serverID int64, allowFullRebuild bool) error 
 	if sv == nil {
 		return fmt.Errorf("服务器 %d 不存在（可能已被删除）", serverID)
 	}
-	cfg, err := c.st.BuildSingboxConfigForServer(sv.ID, c.baseConfig, c.statsListenFor(sv), byTag)
+	local := IsLocalHost(sv.Host)
+	if local && !c.st.LocalSingboxEnabled() {
+		return ErrLocalSingboxDisabled
+	}
+	listen := c.statsListenFor(context.Background(), sv, local)
+	cfg, err := c.st.BuildSingboxConfigForServer(sv.ID, c.baseConfig, listen, byTag)
 	if err != nil {
 		return fmt.Errorf("server %d build config: %w", sv.ID, err)
 	}
 
 	// If the server is on the local machine, apply directly (no SSH).
-	if isLocalHost(sv.Host) {
+	if local {
 		panelCfg, err := c.st.BuildSingboxConfig(c.baseConfig, c.v2rayListen, byTag)
 		if err != nil {
 			return fmt.Errorf("local build config: %w", err)
@@ -1062,28 +1085,33 @@ func (c *Controller) CollectStats(ctx context.Context) (int, error) {
 		}
 	}
 	sources := map[int64]map[string]store.UsageDelta{}
-	if _, ok := c.st.(trafficJournal); ok {
-		fetch, capable := c.stats.(snapshotFetcher)
-		if !capable {
-			fetch = legacySnapshotFetcher{c.stats}
-		}
-		n, err := c.collectTrafficSnapshot(ctx, store.LocalNodeID, nil, fetch)
-		applied += n
-		if err != nil {
+	if c.st.LocalSingboxEnabled() {
+		if _, ok := c.st.(trafficJournal); ok {
+			fetch, capable := c.stats.(snapshotFetcher)
+			if !capable {
+				fetch = legacySnapshotFetcher{c.stats}
+			}
+			n, err := c.collectTrafficSnapshot(ctx, store.LocalNodeID, nil, fetch)
+			applied += n
+			if err != nil {
+				errs = append(errs, fmt.Errorf("local stats: %w", err))
+				c.recordTrafficFailure(store.LocalNodeID, "unavailable")
+			}
+		} else if m, err := c.stats.QueryUserTraffic(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("local stats: %w", err))
 			c.recordTrafficFailure(store.LocalNodeID, "unavailable")
+		} else {
+			sources[store.LocalNodeID] = trafficDeltas(m)
 		}
-	} else if m, err := c.stats.QueryUserTraffic(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("local stats: %w", err))
-		c.recordTrafficFailure(store.LocalNodeID, "unavailable")
-	} else {
-		sources[store.LocalNodeID] = trafficDeltas(m)
 	}
 	for _, rm := range c.remoteStats(ctx) {
 		applied += rm.applied
 		if rm.err != nil {
 			errs = append(errs, rm.err)
-			c.recordTrafficFailure(rm.serverID, "unavailable")
+			// A fleet-level failure (e.g. listing servers) has no local poll.
+			if rm.serverID != store.LocalNodeID {
+				c.recordTrafficFailure(rm.serverID, "unavailable")
+			}
 			continue
 		}
 		if !rm.recorded {
@@ -1135,7 +1163,7 @@ func (c *Controller) remoteStats(ctx context.Context) []remoteResult {
 		// Only poll nodes whose config actually carries the stats API. Polling a
 		// node without the v2ray_api plugin just logs a refused connection every
 		// interval; statsListenFor already decided to omit the block for it.
-		listen := c.statsListenForContext(ctx, sv)
+		listen := c.statsListenFor(ctx, sv, false)
 		if err := ctx.Err(); err != nil {
 			mu.Lock()
 			out = append(out, remoteResult{serverID: sv.ID, err: err})

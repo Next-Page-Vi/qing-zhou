@@ -181,7 +181,7 @@ func TestSystemdRunArgv_PathIsArgumentNotScript(t *testing.T) {
 // escalate nil would silently put every such panel back to "重建配置失败" with
 // no way out but a shell.
 func TestNew_WiresTheSandboxEscape(t *testing.T) {
-	if New("/usr/local/bin/sing-box", "/etc/sing-box/config.json", nil).escalate == nil {
+	if New(FindSingBoxBin, "/etc/sing-box/config.json", nil).escalate == nil {
 		t.Fatal("New left escalate nil: the config write can no longer escape ProtectSystem")
 	}
 }

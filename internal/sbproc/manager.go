@@ -23,8 +23,8 @@ import (
 
 // Manager owns the live sing-box config file and the reload mechanism.
 type Manager struct {
-	bin        string // sing-box binary path (for the default checker)
-	configPath string // live config.json path
+	bin        func() string // resolve on demand, including after a first install
+	configPath string        // live config.json path
 	check      func(path string) error
 	reload     func() error
 	// escalate writes the config from outside this process's mount namespace,
@@ -45,7 +45,7 @@ type Manager struct {
 // New builds a Manager. reload is how sing-box is (re)started after a config
 // swap — e.g. `systemctl restart sing-box`. If reload is nil, Apply only writes
 // the validated config (useful for dry runs / tests).
-func New(bin, configPath string, reload func() error) *Manager {
+func New(bin func() string, configPath string, reload func() error) *Manager {
 	m := &Manager{bin: bin, configPath: configPath, reload: reload}
 	m.check = m.defaultCheck
 	m.escalate = systemdRunSwap
@@ -55,12 +55,13 @@ func New(bin, configPath string, reload func() error) *Manager {
 // defaultCheck runs `sing-box check -c <path>` and returns the tool's output on
 // failure so the operator sees exactly what's wrong.
 func (m *Manager) defaultCheck(path string) error {
-	if m.bin == "" {
+	bin := m.bin()
+	if bin == "" {
 		return fmt.Errorf("sing-box binary path not configured")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, m.bin, "check", "-c", path).CombinedOutput()
+	out, err := exec.CommandContext(ctx, bin, "check", "-c", path).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("sing-box check failed: %v: %s", err, out)
 	}
@@ -367,10 +368,11 @@ func SystemdReload(unit string) func() error {
 //
 // Returns the raw output; interpreting it is sbver's job.
 func (m *Manager) Version(ctx context.Context) (string, error) {
-	if m.bin == "" {
+	bin := m.bin()
+	if bin == "" {
 		return "", errors.New("未配置 sing-box 可执行文件路径")
 	}
-	out, err := exec.CommandContext(ctx, m.bin, "version").CombinedOutput()
+	out, err := exec.CommandContext(ctx, bin, "version").CombinedOutput()
 	if err != nil {
 		// The output carries the real reason (missing file, permission denied),
 		// which is far more useful than "exit status 1".
